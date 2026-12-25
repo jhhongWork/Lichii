@@ -1,0 +1,250 @@
+name: nnk-build
+
+# Personal test build: Windows PGO only, with the nvmap change below applied before the build.
+on:
+  push:
+    branches: [nnk-save-fix]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nnk-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows PGO test build
+    runs-on: windows-2022
+    timeout-minutes: 330
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3000M
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # A handle kept a strong reference to the process that shared its pages (#3476). A handle that
+      # outlived a library applet kept the applet's process alive, so its secure memory was never
+      # freed and the next applet launch ran out of memory (#3594). Remember the process without
+      # owning it: Open() fails once the process is gone, and its page table went with it.
+      - name: Apply the nvmap change
+        shell: python
+        run: |
+          from pathlib import Path
+
+          def edit(path, pairs):
+              p = Path(path)
+              text = p.read_bytes().decode("utf-8")
+              crlf = "\r\n" in text
+              text = text.replace("\r\n", "\n")
+              for old, new in pairs:
+                  assert text.count(old) == 1, (path, text.count(old), old)
+                  text = text.replace(old, new)
+              if crlf:
+                  text = text.replace("\n", "\r\n")
+              p.write_bytes(text.encode("utf-8"))
+
+          base = "src/core/hle/service/nvdrv/"
+          edit(base + "core/nvmap.h", [(
+              "        Kernel::KScopedAutoObject<Kernel::KProcess> device_share_owner;\n",
+              "        //! The process whose pages this handle shares. Not a reference: a handle can outlive the\n"
+              "        //! process, and must not keep its memory allocated.\n"
+              "        Kernel::KernelCore& kernel;\n"
+              "        Kernel::KProcess* device_share_process{};\n"
+              "        u64 device_share_process_id{};\n",
+          )])
+          edit(base + "core/nvmap.cpp", [
+              (
+                  "NvMap::Handle::Handle(Kernel::KernelCore& kernel, u64 size_, Id id_)\n"
+                  "    : size(size_), aligned_size(size), orig_size(size), id(id_), device_share_owner{kernel} {\n",
+                  "NvMap::Handle::Handle(Kernel::KernelCore& kernel_, u64 size_, Id id_)\n"
+                  "    : size(size_), aligned_size(size), orig_size(size), id(id_), kernel{kernel_} {\n",
+              ),
+              (
+                  "    if (device_share_owner.IsNotNull()) {\n"
+                  "        const auto result =\n"
+                  "            device_share_owner->GetPageTable().UnlockForDeviceAddressSpace(address, size);\n"
+                  "        ASSERT(result.IsSuccess());\n"
+                  "    }\n",
+                  "    // Open fails if the process was destroyed. The id tells a new process in the same slot apart.\n"
+                  "    if (device_share_process != nullptr && device_share_process->Open(kernel)) {\n"
+                  "        if (device_share_process->GetProcessId() == device_share_process_id) {\n"
+                  "            const auto result =\n"
+                  "                device_share_process->GetPageTable().UnlockForDeviceAddressSpace(address, size);\n"
+                  "            ASSERT(result.IsSuccess());\n"
+                  "        }\n"
+                  "        device_share_process->Close(kernel);\n"
+                  "    }\n",
+              ),
+          ])
+          edit(base + "devices/nvmap.cpp", [(
+              "        handle_description->device_share_owner.SetObject(process);\n",
+              "        handle_description->device_share_process = process;\n"
+              "        handle_description->device_share_process_id = process->GetProcessId();\n",
+          )])
+
+      - name: Show the change
+        shell: bash
+        run: |
+          git diff
+          ! grep -rn device_share_owner src
+
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP
+            Set-MpPreference -DisableRealtimeMonitoring $true
+          } catch {
+            Write-Host "Skipping Defender tuning: $_"
+          }
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install LLVM
+        shell: pwsh
+        run: ./tools/windows/install-llvm.ps1
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          dir: ${{ runner.temp }}
+          modules: qtimageformats
+          cache: false
+
+      - name: Configure Qt environment
+        shell: pwsh
+        run: |
+          $qtRoot = Join-Path $env:RUNNER_TEMP 'Qt/6.8.3/msvc2022_64'
+          if (-not (Test-Path (Join-Path $qtRoot 'lib/cmake/Qt6') -PathType Container)) {
+            throw "Qt installation missing at $qtRoot"
+          }
+          $qtRootFwd = $qtRoot.Replace('\', '/')
+          "QT_ROOT_DIR=$qtRootFwd" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "Qt6_DIR=$qtRootFwd" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "QT_PLUGIN_PATH=$qtRootFwd/plugins" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          (Join-Path $qtRoot 'bin') | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Install ccache
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'ccache.zip'
+          & curl.exe -fsSL --retry 3 --retry-delay 2 -o $zip https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download ccache" }
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne '6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84') {
+              throw 'ccache checksum mismatch'
+          }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP 'ccache-4.14.2-windows-x86_64' | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Install glslang
+        shell: pwsh
+        run: ./tools/windows/install-glslang.ps1
+
+      - name: Restore downloads and compiler objects
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            .cache/cpm
+            .ccache
+            .lto-cache
+          key: nnk-objects-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nnk-objects-v1-
+
+      - name: Configure
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: 1
+          MSYS2_ARG_CONV_EXCL: "*"
+        run: |
+          set -euo pipefail
+          test -s lichii-windows.profdata
+          base_flags="-DWIN32 -D_WINDOWS -DNOMINMAX"
+          root=$(cygpath -m "$PWD")
+          strip_n=$(( $(printf '%s' "$root" | tr -cd / | wc -c) + 1 ))
+          src_flags="-Z7 -gcodeview-ghash -flto=thin"
+          src_flags+=" -fmacro-prefix-map=$root/= -mllvm -static-func-strip-dirname-prefix=$strip_n"
+          src_flags+=" -fprofile-use=$root/lichii-windows.profdata"
+          src_flags+=" -mllvm -pgo-warn-missing-function -mllvm -no-pgo-warn-mismatch-comdat-weak=false"
+          src_flags+=" -Wno-error=profile-instr-out-of-date -Wno-error=profile-instr-unprofiled"
+          src_flags+=" -Wno-error=backend-plugin"
+          lto_cache="/lldltocache:$root/.lto-cache /lldltocachepolicy:prune_interval=0s:prune_after=12h:cache_size_bytes=1600m"
+          cmake -S . -B build/release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DLICHII_TESTS=OFF \
+            -DLICHII_CMD=ON \
+            -DLICHII_ROOM=OFF \
+            -DLICHII_ROOM_STANDALONE=OFF \
+            -DLICHII_USE_BUNDLED_QT=OFF \
+            -DENABLE_FLYHIGH=ON \
+            -DENABLE_QT_TRANSLATION=ON \
+            -DLICHII_USE_BUNDLED_SDL3=ON \
+            -DENABLE_UPDATE_CHECKER=ON \
+            -DLICHII_BUILD_TAG=nightly \
+            "-DLICHII_BUILD_LABEL=NNK save fix test" \
+            -DLICHII_BUG_REPORT_URL= \
+            -DLICHII_USE_PENDING_RELEASE_NOTES=OFF \
+            -DLICHII_BUILD_PLATFORM=windows-x86_64-pgo \
+            -DUSE_DISCORD_PRESENCE=ON \
+            -DUSE_CCACHE=ON \
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
+            -DCMAKE_JOB_POOLS:STRING=link=1 \
+            -DCMAKE_JOB_POOL_LINK=link \
+            "-DCMAKE_C_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" \
+            "-DCMAKE_CXX_COMPILER=$LLVM_ROOT/bin/clang-cl.exe" \
+            "-DCMAKE_LINKER=$LLVM_ROOT/bin/lld-link.exe" \
+            "-DCMAKE_AR=$LLVM_ROOT/bin/llvm-lib.exe" \
+            "-DCMAKE_EXE_LINKER_FLAGS=/DEBUG:GHASH /DEBUG:FULL /OPT:REF /OPT:ICF $lto_cache" \
+            "-DCMAKE_C_FLAGS=$base_flags" \
+            "-DCMAKE_CXX_FLAGS=-EHsc $base_flags" \
+            "-DLICHII_SRC_COMPILE_OPTIONS=$src_flags"
+
+      - name: Build
+        shell: bash
+        env:
+          CCACHE_COMPILERCHECK: string:${{ hashFiles('tools/windows/install-llvm.ps1') }}
+        run: |
+          set -o pipefail
+          ccache --zero-stats
+          # The missing-profile warnings run to tens of thousands of lines; keep the rest readable.
+          cmake --build build/release --target lichii lichii-cmd lichii-updater --parallel 2>&1 |
+            grep -v --line-buffered -E 'no profile data available for function|function control flow change detected'
+          ccache --show-stats
+
+      - name: Save downloads and compiler objects
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .cache/cpm
+            .ccache
+            .lto-cache
+          key: nnk-objects-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Package
+        shell: pwsh
+        run: |
+          foreach ($file in 'lichii.exe', 'eden-cli.exe', 'flyhigh.dll') {
+            if (-not (Test-Path "build/release/bin/$file" -PathType Leaf)) { throw "$file was not produced" }
+          }
+          Remove-Item build/release/bin/*.pdb
+          windeployqt --release --no-translations build/release/bin/lichii.exe
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: lichii-windows-x86_64-pgo-nnk
+          path: build/release/bin/
+          if-no-files-found: error
+          retention-days: 14
