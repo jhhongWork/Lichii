@@ -11,6 +11,7 @@ name: nnk-build
 # v1: plus3, with a setting for the hang markers (Debug, Logging: "AMD GPU hang diagnostics").
 # v2: v1, with favourites first in the library.
 # v3: v2, with games that can be hidden, and one copy shown of a game that is on two drives.
+# v4: v3, with later upstream speedups (shader translation, CPU code) and crash fixes.
 # Only this one is built now; the others are in earlier commits.
 on:
   push:
@@ -33,7 +34,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v3
+          - variant: v4
+            later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -838,10 +840,10 @@ jobs:
 
           '@
           $text = Swap-Text $text @'
-              void SortLibrary(int column, Qt::SortOrder order, bool recent) {
+                  return QSortFilterProxyModel::data(index, role);
+              }
 
           '@ @'
-              QVariant data(const QModelIndex& index, int role) const override {
                   // The folder's name tells copies apart: with one copy shown there is nothing to tell.
                   if (role == GameListItemPath::LibraryFolderNameRole && !show_hidden &&
                       system_drive_ids.contains(
@@ -851,8 +853,6 @@ jobs:
                   }
                   return QSortFilterProxyModel::data(index, role);
               }
-
-              void SortLibrary(int column, Qt::SortOrder order, bool recent) {
 
           '@
           $text = Swap-Text $text @'
@@ -1016,6 +1016,46 @@ jobs:
           'hidden games applied'
           git diff --stat
 
+      # Upstream pull requests that go on top of the edits above, pinned the same way.
+      - name: Apply the later speedups and crash fixes
+        shell: bash
+        env:
+          PICKS: ${{ matrix.later }}
+        run: |
+          set -euo pipefail
+          dir=$(cygpath -u "$RUNNER_TEMP")/later
+          mkdir "$dir"
+          cat > "$dir/sums" <<'EOF'
+          1e1bb1dd8ce81300f31f8ec0b4b8171f21ecf25d8bd41694a4e3962fe52a7b4a  3527.diff
+          f9c6fb072ce6401eef4d8b95214e81ef53aa74681a1001c85f1a6b97d6d46aa1  3578.diff
+          854ebefe142135e3afbf0c4f15e10fa104757efc4a79f146187de3c30f722c46  3630.diff
+          5ea9823def2ebec1614bc7fcc2ba6b053e49894efdd7d757d3e850135594b253  3652.diff
+          394080131b6d95eef7486f6d133a92195d64bd4b4545e7de143bcfe2d05fe1d4  3655.diff
+          7d54b5d52bb3c081aefc522af94376ffc82d724b458332d02af64ac9193c586c  3656.diff
+          acacc5ebb07f9e084d78d75c3f71d10e0251545638a61402e9a65b11cca43cbe  3658.diff
+          b68596a63b0243ed1b775f5d54c100641fb3255c4465761391d785f702ccbdb8  3679.diff
+          9e0a269414dcedeaf6b367adb0fac797689c8b73d144e218b647a1d92cabb076  3687.diff
+          bed481dba239464f9616d381d145a8e1b5f526450e286a97935d555c086e122e  3688.diff
+          748f4f78ebc3a14d51ae9fa8be52d103450e7e5bff5fcf9406fbb7e19f1e5278  3695.diff
+          ab189bad8279a10182c0367b1c14b23fd5f1bf1279d0e3d1ff4764bc3e79e96e  3698.diff
+          b5ed8ee2a6706134139ead475df0fe3e8d0e0b7056b4b0ef81d23233a526dd1e  3754.diff
+          68110666af361bf4bb709c0895dfa85984a125d2d463b6f2a84da77759c1f363  3826.diff
+          a971ac55dc138750a76cb5311158fb1808826747b33abf50c69c97e68e02fe08  3846.diff
+          534816982e9c0fafb8df0b63d8b68b96f405fe72d32c1c1357c9b920f806ca01  3847.diff
+          f3662b38cd5c6034c183cf5642d6114a0e60be3c3b9cb22ad6aa241a41fedb23  3848.diff
+          fca3921eb364aee42fcfcd3b4426d3f7c6fc043da753f80a7dd24e8703e49507  3850.diff
+          9c078c0731cc42ae7f905a223b6d5806dc7400b8393ea375a95b9a7e177a31d7  3853.diff
+          ffdc7d8b9469931e0ac4befe42f2046670c36e89d22a4c7d818687081970e37e  3877.diff
+          d690c054e47c367c3b7259d28ba3a77ad12a4e21bb95678e71a2170df19326d8  3889.diff
+          EOF
+          for n in $PICKS; do
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$dir/$n.diff" "https://github.com/zortos293/Lichii/pull/$n.diff"
+            (cd "$dir" && grep "  $n.diff$" sums | sha256sum -c -)
+            git apply --verbose --exclude='src/tests/*' --exclude='*.md' "$dir/$n.diff"
+            sleep 1
+          done
+          git diff --stat
+
       - name: Exclude build directories from Windows Defender
         shell: pwsh
         run: |
@@ -1083,6 +1123,7 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-v3-v1-
             base650-v2-v1-
             base650-v1-v1-
             base650-plus3-v1-
