@@ -6,7 +6,9 @@ name: nnk-build
 # plus2: plus, with large ASTC arrays decoded a few layers per submission (one submission for all of
 # them hung an RX 7600M XT in Ocarina of Time). EDEN_NX2_HANG_MARKERS=1 turns on the GPU hang markers
 # of #3634, widened here to every draw, dispatch, clear, blit, copy and query copy.
-# Only this one is built now; safe and plus are in an earlier commit.
+# plus3: plus2, with #1798 (large uneven-mip ASTC arrays kept as BC on AMD, here with a submission per
+# batch) and the console badges of #3724.
+# Only this one is built now; the others are in earlier commits.
 on:
   push:
     branches: [nnk-save-fix]
@@ -28,8 +30,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: plus2
-            picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634
+          - variant: plus3
+            picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M
@@ -72,18 +74,30 @@ jobs:
           4025b2ef0c43ce45fc14644901028a2834c043524dce38bb92697c1dc6ad8090  2385.diff
           433adc0e9e84adbf1b752832275b1a3eac13e299f1eb0984d35e07e6259152e6  3899.diff
           fe8514a640ff5f9703a879c47e332709b6cdc6d7072f2d4d2eac2ab1e8599ecf  3634.diff
+          2b38919e2ba81b16bf68ede1e7e1f7f2b40157a1d790702e3b6fe188721d2c44  1798.diff
+          56c7c34081894eccb321f0718b07ee4d17319fba88d1c2f5af5ccfda3162cc92  3724.diff
           EOF
           for n in $PICKS; do
             curl -fsSL --retry 3 -o "$dir/$n.diff" "https://github.com/zortos293/Lichii/pull/$n.diff"
             (cd "$dir" && grep "  $n.diff$" sums | sha256sum -c -)
-            git apply --verbose --exclude='src/tests/*' --exclude='*.md' "$dir/$n.diff"
+            skip=()
+            if [ "$n" = 3724 ]; then
+              # The picture is not in a .diff; the four sources differ in build-650 and are edited below.
+              skip=(--exclude=dist/switch2_logo.png --exclude=src/lichii/configuration/configure_dialog.cpp
+                    --exclude=src/lichii/configuration/configure_ui.cpp --exclude=src/lichii/main_window.cpp
+                    --exclude=src/qt_common/config/uisettings.h)
+              curl -fsSL --retry 3 -o dist/switch2_logo.png \
+                https://raw.githubusercontent.com/zortos293/Lichii/ec988e126fba20271378d8ef6c9425a4f6615fc8/dist/switch2_logo.png
+              echo "03c3dd0afe11e9fcfe4dba31f6c4f5a0f7038e39600e94c3061c931e59b1a404  dist/switch2_logo.png" | sha256sum -c -
+            fi
+            git apply --verbose --exclude='src/tests/*' --exclude='*.md' "${skip[@]}" "$dir/$n.diff"
           done
           # The log's version line names the variant; the release tag stays a plain build-N.
           sed -i "s/^set(GIT_DESC \${BUILD_VERSION})\$/set(GIT_DESC \"\${BUILD_VERSION}-650base-$VARIANT\")/" CMakeModules/GenerateSCMRev.cmake
           grep -F -- "-650base-$VARIANT" CMakeModules/GenerateSCMRev.cmake
           git diff --stat
 
-      - name: Split the ASTC decode and mark every GPU command
+      - name: Split the ASTC decodes, mark every GPU command, place the badges
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -365,6 +379,156 @@ jobs:
           '@
           Save-Source $path $text
           'decode split applied'
+
+          # #1798 decodes these arrays in batches but submits them all at once: submit after every batch, and
+          # keep a batch as small as the submissions above.
+          $path = 'renderer_vulkan/vk_compute_pass.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                                std::span<const VideoCommon::SwizzleParameters> swizzles);
+
+          private:
+              Scheduler& scheduler;
+              StagingBufferPool& staging_buffer_pool;
+              ComputePassDescriptorQueue& compute_pass_descriptor_queue;
+              MemoryAllocator& memory_allocator;
+          };
+
+          /// Compresses an RGBA8 image level
+          '@ @'
+                                std::span<const VideoCommon::SwizzleParameters> swizzles);
+
+              /// Submits what is recorded and keeps the uploads it reads for the commands that follow.
+              void SubmitBatch();
+
+          private:
+              Scheduler& scheduler;
+              StagingBufferPool& staging_buffer_pool;
+              ComputePassDescriptorQueue& compute_pass_descriptor_queue;
+              MemoryAllocator& memory_allocator;
+          };
+
+          /// Compresses an RGBA8 image level
+          '@
+          Save-Source $path $text
+
+          $path = 'renderer_vulkan/vk_compute_pass.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          void ASTCDecoderPass::Assemble(Image& image, const StagingBufferRef& map,
+          '@ @'
+          void ASTCDecoderPass::SubmitBatch() {
+              const u64 submitted_tick = scheduler.CurrentTick();
+              scheduler.Flush();
+              staging_buffer_pool.ExtendTick(submitted_tick);
+          }
+
+          void ASTCDecoderPass::Assemble(Image& image, const StagingBufferRef& map,
+          '@
+          $text = Swap-Text $text @'
+                                       info.size.width, info.size.height, srgb);
+              }
+          '@ @'
+                                       info.size.width, info.size.height, srgb);
+                  if (base + count < layers) {
+                      decoder.SubmitBatch();
+                  }
+              }
+          '@
+          Save-Source $path $text
+
+          $path = 'renderer_vulkan/vk_texture_cache.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  batch = static_cast<u32>(std::clamp<u64>(MaxDecodeBytes / decode_layer_bytes, 1, layers));
+              }
+          '@ @'
+                  // Each batch is a submission of its own (TranscodeAstcBatches): small for these arrays.
+                  const u64 batch_bytes = rescaled ? u64{32} << 20 : MaxDecodeBytes;
+                  batch = static_cast<u32>(std::clamp<u64>(batch_bytes / decode_layer_bytes, 1, layers));
+              }
+          '@
+          Save-Source $path $text
+          'batch submits applied'
+
+          # The places of #3724 that differ in build-650.
+          $path = '../qt_common/config/uisettings.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              Setting<u16, true> banner_height{linkage, 0, 0, 1024, "banner_height", Category::UiGameList};
+
+          '@ @'
+              Setting<u16, true> banner_height{linkage, 0, 0, 1024, "banner_height", Category::UiGameList};
+              Setting<bool> show_console_badges{linkage, true, "show_console_badges", Category::UiGameList};
+
+          '@
+          Save-Source $path $text
+
+          $path = '../lichii/configuration/configure_dialog.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                           QStringLiteral("steamgriddb_auto_art|%1|%2")
+
+          '@ @'
+                           QStringLiteral("show_console_badges|%1|%2")
+                               .arg(tr("Show console badges"),
+                                    tr("Marks Switch 1 and Switch 2 games in the All library")),
+                           QStringLiteral("steamgriddb_auto_art|%1|%2")
+
+          '@
+          Save-Source $path $text
+
+          $path = '../lichii/configuration/configure_ui.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              UISettings::values.show_play_time = ui->show_play_time->isChecked();
+
+          '@ @'
+              UISettings::values.show_play_time = ui->show_play_time->isChecked();
+              UISettings::values.show_console_badges = ui->show_console_badges->isChecked();
+
+          '@
+          $text = Swap-Text $text @'
+              ui->show_play_time->setChecked(UISettings::values.show_play_time.GetValue());
+
+          '@ @'
+              ui->show_play_time->setChecked(UISettings::values.show_play_time.GetValue());
+              ui->show_console_badges->setChecked(UISettings::values.show_console_badges.GetValue());
+
+          '@
+          Save-Source $path $text
+
+          $path = '../lichii/main_window.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              CheckIconSize();
+
+              ui->action_Show_Game_Name->setChecked(
+          '@ @'
+              ui->menuGame_Icon_Size->addSeparator();
+              ui->menuGame_Icon_Size->addAction(ui->action_Show_Console_Badges);
+              connect(ui->menuGame_Icon_Size, &QMenu::aboutToShow, this, [this] {
+                  ui->action_Show_Console_Badges->setChecked(
+                      UISettings::values.show_console_badges.GetValue());
+              });
+              connect(ui->action_Show_Console_Badges, &QAction::triggered, this, [this](bool checked) {
+                  UISettings::values.show_console_badges = checked;
+                  game_list->UpdateConsoleBadges();
+                  config->SaveAllValues();
+              });
+
+              CheckIconSize();
+
+              ui->action_Show_Game_Name->setChecked(
+          '@
+          $text = Swap-Text $text @'
+          ui.steamgriddb_api_key.GetValue(), ui.steamgriddb_auto_art.GetValue()};
+          '@ @'
+          ui.steamgriddb_api_key.GetValue(), ui.steamgriddb_auto_art.GetValue(),
+                                ui.show_console_badges.GetValue()};
+          '@
+          Save-Source $path $text
+          'console badges applied'
           git diff --stat
 
       - name: Exclude build directories from Windows Defender
@@ -434,6 +598,7 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-plus2-v1-
             base650-plusdiag2-v1-
             base650-plusdiag-v1-
             base650-plus-v1-
