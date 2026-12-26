@@ -1258,7 +1258,7 @@ jobs:
           diff=$(cygpath -u "$RUNNER_TEMP")/savestate.diff
           curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$diff" \
             "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/savestate-650base.diff"
-          echo "36ec07da65305eab4ca3858d0c4be6dc25cae63af2335db0cdd61fd928c5905e  $diff" | sha256sum -c -
+          echo "070f7932be2be0074f8c849bec204de23b206da9505fd4ab170a3dfa2c95ee76  $diff" | sha256sum -c -
           git apply --whitespace=nowarn "$diff"
           git diff --stat | tail -n 3
 
@@ -1393,7 +1393,7 @@ jobs:
           set -o pipefail
           ccache --zero-stats
           # The missing-profile warnings run to tens of thousands of lines; keep the rest readable.
-          cmake --build build/release --target lichii lichii-cmd lichii-updater --parallel 2>&1 |
+          cmake --build build/release --target lichii lichii-cmd lichii-updater --parallel -- -k 0 2>&1 |
             grep -v --line-buffered -E 'no profile data available for function|function control flow change detected'
           ccache --show-stats
 

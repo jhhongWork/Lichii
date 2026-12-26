@@ -8646,7 +8646,7 @@ diff --git a/src/core/hle/kernel/k_synchronization_object.cpp b/src/core/hle/ker
 +
 +std::span<KSynchronizationObject* const> KSynchronizationObject::ObjectsOfWait(
 +    const KThreadQueue* queue) {
-+    return queue->GetObjectsForDebugging();
++    return static_cast<const ThreadQueueImplForKSynchronizationObjectWait*>(queue)->Objects();
 +}
 +
 +KSynchronizationObject::RebuiltWait KSynchronizationObject::MakeWait(
