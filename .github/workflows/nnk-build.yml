@@ -13,6 +13,8 @@ name: nnk-build
 # v3: v2, with games that can be hidden, and one copy shown of a game that is on two drives.
 # v4: v3, with later upstream speedups (shader translation, CPU code) and crash fixes.
 # v5: v4, with Mario Kart World's terrain and water maps from upstream's #3595.
+# v6: v5, with save states: a test build. They are upstream's #3512 as first proposed, its review fixes
+# and five later fixes, fitted to build-650 in savestate-650base.diff beside this file.
 # Only this one is built now; the others are in earlier commits.
 on:
   push:
@@ -35,7 +37,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v5
+          - variant: v6
             later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
@@ -1248,6 +1250,18 @@ jobs:
           git apply --verbose "$dir/mkw.diff"
           git diff --stat
 
+      # Save states (#3512), fitted to the source as it is after the steps above.
+      - name: Apply the save states
+        shell: bash
+        run: |
+          set -euo pipefail
+          diff=$(cygpath -u "$RUNNER_TEMP")/savestate.diff
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$diff" \
+            "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/savestate-650base.diff"
+          echo "36ec07da65305eab4ca3858d0c4be6dc25cae63af2335db0cdd61fd928c5905e  $diff" | sha256sum -c -
+          git apply --whitespace=nowarn "$diff"
+          git diff --stat | tail -n 3
+
       - name: Exclude build directories from Windows Defender
         shell: pwsh
         run: |
@@ -1315,13 +1329,13 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-v5-v1-
             base650-v4-v1-
             base650-v3-v1-
             base650-v2-v1-
             base650-v1-v1-
             base650-plus3-v1-
             base650-plus2-v1-
-            base650-plus-v1-
             base650-
 
       - name: Configure
