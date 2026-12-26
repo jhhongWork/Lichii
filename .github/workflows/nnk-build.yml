@@ -9,6 +9,7 @@ name: nnk-build
 # plus3: plus2, with #1798 (large uneven-mip ASTC arrays kept as BC on AMD, here with a submission per
 # batch) and the console badges of #3724.
 # v1: plus3, with a setting for the hang markers (Debug, Logging: "AMD GPU hang diagnostics").
+# v2: v1, with favourites first in the library.
 # Only this one is built now; the others are in earlier commits.
 on:
   push:
@@ -31,7 +32,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v1
+          - variant: v2
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -637,6 +638,51 @@ jobs:
           '@
           Save-Source $path $text
           'hang marker switch applied'
+
+          # Favourites come first in the library, whatever it is sorted by.
+          $path = '../lichii/game/game_list.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                      return sortOrder() == Qt::AscendingOrder ? left.row() < right.row()
+                                                               : left.row() > right.row();
+                  }
+
+          '@ @'
+                      return sortOrder() == Qt::AscendingOrder ? left.row() < right.row()
+                                                               : left.row() > right.row();
+                  }
+                  // A descending sort asks this with the two games swapped.
+                  const auto is_favorite = [](const QModelIndex& item) {
+                      return UISettings::values.favorited_ids.contains(
+                          item.data(GameListItemPath::ProgramIdRole).toULongLong());
+                  };
+                  if (const bool favorite = is_favorite(lhs); favorite != is_favorite(rhs)) {
+                      return favorite == (sortOrder() == Qt::AscendingOrder);
+                  }
+
+          '@
+          $text = Swap-Text $text @'
+              item_model->ToggleFavorite(program_id);
+              ApplyFilter();
+
+          '@ @'
+              item_model->ToggleFavorite(program_id);
+              ApplyFilter();
+              RefreshLibraryOrder();
+
+          '@
+          $text = Swap-Text $text @'
+                  UISettings::values.favorited_ids.clear();
+                  m_currentView->viewport()->update();
+
+          '@ @'
+                  UISettings::values.favorited_ids.clear();
+                  RefreshLibraryOrder();
+                  m_currentView->viewport()->update();
+
+          '@
+          Save-Source $path $text
+          'favourites first applied'
           git diff --stat
 
       - name: Exclude build directories from Windows Defender
@@ -706,6 +752,7 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-v1-v1-
             base650-plus3-v1-
             base650-plus2-v1-
             base650-plusdiag2-v1-
