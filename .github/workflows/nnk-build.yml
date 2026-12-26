@@ -8,6 +8,7 @@ name: nnk-build
 # of #3634, widened here to every draw, dispatch, clear, blit, copy and query copy.
 # plus3: plus2, with #1798 (large uneven-mip ASTC arrays kept as BC on AMD, here with a submission per
 # batch) and the console badges of #3724.
+# v1: plus3, with a setting for the hang markers (Debug, Logging: "AMD GPU hang diagnostics").
 # Only this one is built now; the others are in earlier commits.
 on:
   push:
@@ -30,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: plus3
+          - variant: v1
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -529,6 +530,113 @@ jobs:
           '@
           Save-Source $path $text
           'console badges applied'
+
+          # A switch for the GPU hang markers in the settings, beside the environment variable.
+          $path = '../common/settings.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              Setting<bool> renderer_debug{linkage, false, "debug", Category::RendererDebug};
+
+          '@ @'
+              Setting<bool> renderer_debug{linkage, false, "debug", Category::RendererDebug};
+              Setting<bool> gpu_hang_markers{linkage, false, "gpu_hang_markers", Category::RendererDebug};
+
+          '@
+          Save-Source $path $text
+
+          $path = 'vulkan_common/vulkan_device.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              if (std::getenv("EDEN_NX2_HANG_MARKERS") != nullptr &&
+                  supported_extensions.contains(VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) {
+
+          '@ @'
+              const bool wants_hang_markers = Settings::values.gpu_hang_markers.GetValue() ||
+                                              std::getenv("EDEN_NX2_HANG_MARKERS") != nullptr;
+              if (wants_hang_markers) {
+                  LOG_INFO(Render_Vulkan, "GPU hang diagnostics: {}",
+                           supported_extensions.contains(VK_AMD_BUFFER_MARKER_EXTENSION_NAME)
+                               ? "on"
+                               : "not supported by the driver");
+              }
+              if (wants_hang_markers &&
+                  supported_extensions.contains(VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) {
+
+          '@
+          Save-Source $path $text
+
+          $path = '../lichii/configuration/configure_debug.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              ui->extended_logging->setChecked(Settings::values.extended_logging.GetValue());
+
+          '@ @'
+              ui->extended_logging->setChecked(Settings::values.extended_logging.GetValue());
+              ui->gpu_hang_markers->setEnabled(runtime_lock);
+              ui->gpu_hang_markers->setChecked(Settings::values.gpu_hang_markers.GetValue());
+
+          '@
+          $text = Swap-Text $text @'
+              Settings::values.extended_logging = ui->extended_logging->isChecked();
+
+          '@ @'
+              Settings::values.extended_logging = ui->extended_logging->isChecked();
+              Settings::values.gpu_hang_markers = ui->gpu_hang_markers->isChecked();
+
+          '@
+          Save-Source $path $text
+
+          $path = '../lichii/configuration/configure_debug.ui'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                   <item row="1" column="3">
+                    <widget class="QPushButton" name="open_log_button">
+
+          '@ @'
+                   <item row="2" column="0" colspan="4">
+                    <widget class="QCheckBox" name="gpu_hang_markers">
+                     <property name="text">
+                      <string>AMD GPU hang diagnostics</string>
+                     </property>
+                    </widget>
+                   </item>
+                   <item row="1" column="3">
+                    <widget class="QPushButton" name="open_log_button">
+
+          '@
+          Save-Source $path $text
+
+          $path = '../lichii/configuration/configure_dialog.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              QStringList removed{
+                  QStringLiteral("select_user_on_boot"),
+
+          '@ @'
+              // This build's own setting: the translations do not have it.
+              const bool korean = UISettings::values.language.GetValue().starts_with("ko");
+              const QString hang_markers_name = korean ? QStringLiteral("AMD GPU \uBA48\uCDA4 \uC9C4\uB2E8 \uB85C\uADF8")
+                                                       : QStringLiteral("AMD GPU hang diagnostics");
+              const QString hang_markers_description =
+                  korean ? QStringLiteral("\uADF8\uB798\uD53D\uCE74\uB4DC\uAC00 \uBA48\uCD94\uBA74 \uC6D0\uC778\uC774 \uB41C \uC791\uC5C5\uC744 \uB85C\uADF8\uC5D0 \uAE30\uB85D\uD569\uB2C8\uB2E4. \uB2E4\uC74C \uAC8C\uC784 \uC2E4\uD589\uBD80\uD130 \uC801\uC6A9\uB429\uB2C8\uB2E4")
+                         : QStringLiteral("Logs the work that was running when the GPU hangs. Applies the "
+                                          "next time a game starts");
+
+              QStringList removed{
+                  QStringLiteral("select_user_on_boot"),
+
+          '@
+          $text = Swap-Text $text @'
+                           QStringLiteral("extended_logging|%1|%2")
+
+          '@ @'
+                           QStringLiteral("gpu_hang_markers|%1|%2")
+                               .arg(hang_markers_name, hang_markers_description),
+                           QStringLiteral("extended_logging|%1|%2")
+
+          '@
+          Save-Source $path $text
+          'hang marker switch applied'
           git diff --stat
 
       - name: Exclude build directories from Windows Defender
@@ -598,6 +706,7 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-plus3-v1-
             base650-plus2-v1-
             base650-plusdiag2-v1-
             base650-plusdiag-v1-
