@@ -10,6 +10,7 @@ name: nnk-build
 # batch) and the console badges of #3724.
 # v1: plus3, with a setting for the hang markers (Debug, Logging: "AMD GPU hang diagnostics").
 # v2: v1, with favourites first in the library.
+# v3: v2, with games that can be hidden, and one copy shown of a game that is on two drives.
 # Only this one is built now; the others are in earlier commits.
 on:
   push:
@@ -32,7 +33,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v2
+          - variant: v3
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -683,6 +684,336 @@ jobs:
           '@
           Save-Source $path $text
           'favourites first applied'
+
+          # Games can be hidden from the library and shown again. A game that is also on the system drive is
+          # shown from there only.
+          $path = '../qt_common/config/uisettings.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              QVector<u64> favorited_ids;
+
+          '@ @'
+              QVector<u64> favorited_ids;
+              // Files, with forward slashes: two copies of a game are hidden one by one.
+              QStringList hidden_games;
+              Setting<bool> hide_duplicate_games{linkage, true, "hide_duplicate_games", Category::UiGameList};
+
+          '@
+          Save-Source $path $text
+
+          $path = '../qt_common/config/qt_config.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              const int linked_size = BeginArray("ryujinx_linked");
+
+          '@ @'
+              const int hidden_size = BeginArray("hidden_games");
+              for (int i = 0; i < hidden_size; i++) {
+                  SetArrayIndex(i);
+                  const auto file = QString::fromStdString(ReadStringSetting(std::string("path")));
+                  if (!file.isEmpty()) {
+                      UISettings::values.hidden_games.append(file);
+                  }
+              }
+              EndArray();
+
+              const int linked_size = BeginArray("ryujinx_linked");
+
+          '@
+          $text = Swap-Text $text @'
+              EndArray(); // favorites
+
+          '@ @'
+              EndArray(); // favorites
+
+              BeginArray(std::string("hidden_games"));
+              for (int i = 0; i < UISettings::values.hidden_games.size(); i++) {
+                  SetArrayIndex(i);
+                  WriteStringSetting(std::string("path"), UISettings::values.hidden_games[i].toStdString());
+              }
+              EndArray(); // hidden_games
+
+          '@
+          Save-Source $path $text
+
+          $path = '../lichii/main_window.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  QVector<u64> old_favorited_ids = std::move(UISettings::values.favorited_ids);
+
+          '@ @'
+                  QVector<u64> old_favorited_ids = std::move(UISettings::values.favorited_ids);
+                  QStringList old_hidden_games = std::move(UISettings::values.hidden_games);
+
+          '@
+          $text = Swap-Text $text @'
+                  UISettings::values.favorited_ids = std::move(old_favorited_ids);
+
+          '@ @'
+                  UISettings::values.favorited_ids = std::move(old_favorited_ids);
+                  UISettings::values.hidden_games = std::move(old_hidden_games);
+
+          '@
+          $text = Swap-Text $text @'
+              UISettings::values.favorited_ids.clear();
+
+          '@ @'
+              UISettings::values.favorited_ids.clear();
+              UISettings::values.hidden_games.clear();
+
+          '@
+          Save-Source $path $text
+
+          $path = '../lichii/game/game_list.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text "class QAbstractItemView;`n" "class QAbstractItemView;`nclass QMenu;`n"
+          $text = Swap-Text $text @'
+              void ToggleFavorite(u64 program_id);
+
+          '@ @'
+              void ToggleFavorite(u64 program_id);
+              void SetGameHidden(const QString& path, bool hidden);
+              /// The menu entries that change which games the library shows.
+              void AddVisibilityActions(QMenu& menu);
+
+          '@
+          $text = Swap-Text $text @'
+              bool library_update_pending = false;
+
+          '@ @'
+              bool library_update_pending = false;
+              bool show_hidden_games = false;
+
+          '@
+          Save-Source $path $text
+
+          $path = '../lichii/game/game_list.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text "#include <QListView>`n" "#include <QListView>`n#include <QLocale>`n"
+          $text = Swap-Text $text @'
+          constexpr int MaxParallelLookups = 2;
+          } // namespace
+
+          '@ @'
+          constexpr int MaxParallelLookups = 2;
+
+          /// A game's file the way the settings file keeps it.
+          QString HiddenGameKey(QString path) {
+              path.replace(QLatin1Char('\\'), QLatin1Char('/'));
+              path.replace(QStringLiteral("//"), QStringLiteral("/"));
+              return path;
+          }
+
+          /// This build's own texts: the translations do not have them.
+          QString OwnText(const char* english, const char16_t* korean) {
+              const std::string& language = UISettings::values.language.GetValue();
+              // Without a choice in the settings, the translations follow the system too.
+              const bool is_korean = language.empty() ? QLocale().language() == QLocale::Korean
+                                                      : language.starts_with("ko");
+              return is_korean ? QString::fromUtf16(korean) : QString::fromLatin1(english);
+          }
+          } // namespace
+
+          '@
+          $text = Swap-Text $text @'
+              void SetFilter(const QString& text, Lichii::LibraryPlatform platform) {
+                  query = text;
+                  platform_filter = platform;
+
+          '@ @'
+              void SetFilter(const QString& text, Lichii::LibraryPlatform platform, bool only_hidden) {
+                  query = text;
+                  platform_filter = platform;
+                  show_hidden = only_hidden;
+                  system_drive_ids.clear();
+                  if (UISettings::values.hide_duplicate_games.GetValue()) {
+                      for (int row = 0; row < library->rowCount(); ++row) {
+                          const QModelIndex item = library->index(row, 0);
+                          const u64 id = item.data(GameListItemPath::ProgramIdRole).toULongLong();
+                          if (id != 0 && IsOnSystemDrive(item)) {
+                              system_drive_ids.insert(id);
+                          }
+                      }
+                  }
+
+          '@
+          $text = Swap-Text $text @'
+              void SortLibrary(int column, Qt::SortOrder order, bool recent) {
+
+          '@ @'
+              QVariant data(const QModelIndex& index, int role) const override {
+                  // The folder's name tells copies apart: with one copy shown there is nothing to tell.
+                  if (role == GameListItemPath::LibraryFolderNameRole && !show_hidden &&
+                      system_drive_ids.contains(
+                          QSortFilterProxyModel::data(index, GameListItemPath::ProgramIdRole)
+                              .toULongLong())) {
+                      return {};
+                  }
+                  return QSortFilterProxyModel::data(index, role);
+              }
+
+              void SortLibrary(int column, Qt::SortOrder order, bool recent) {
+
+          '@
+          $text = Swap-Text $text @'
+                  case GameListItemType::Game: {
+                      return (platform_filter
+
+          '@.TrimEnd("`n", "`r") @'
+                  case GameListItemType::Game: {
+                      const bool hidden = UISettings::values.hidden_games.contains(
+                          HiddenGameKey(item.data(GameListItemPath::FullPathRole).toString()));
+                      if (hidden != show_hidden) {
+                          return false;
+                      }
+                      if (!show_hidden && !IsOnSystemDrive(item) &&
+                          system_drive_ids.contains(
+                              item.data(GameListItemPath::ProgramIdRole).toULongLong())) {
+                          return false;
+                      }
+                      return (platform_filter
+
+          '@.TrimEnd("`n", "`r")
+          $text = Swap-Text $text @'
+          private:
+              GameListModel* library;
+              QString query;
+
+          '@ @'
+          private:
+              static bool IsOnSystemDrive(const QModelIndex& item) {
+                  static const QString root = QDir::rootPath();
+                  return HiddenGameKey(item.data(GameListItemPath::FullPathRole).toString())
+                      .startsWith(root, Qt::CaseInsensitive);
+              }
+
+              GameListModel* library;
+              QString query;
+              bool show_hidden = false;
+              /// Games with a copy on the system drive, while the other copies are left out.
+              QSet<u64> system_drive_ids;
+
+          '@
+          $text = Swap-Text $text @'
+              connect(item_model, &GameListModel::RowsAdded, this, [this] {
+                  if (!std::exchange(library_update_pending, true)) {
+                      QTimer::singleShot(250, this, [this] {
+                          library_update_pending = false;
+                          UpdateLibrary();
+                      });
+                  }
+              });
+
+          '@ @'
+              // Filtering again also finds out which games have another copy now.
+              const auto update_soon = [this] {
+                  if (!std::exchange(library_update_pending, true)) {
+                      QTimer::singleShot(250, this, [this] {
+                          library_update_pending = false;
+                          ApplyFilter();
+                      });
+                  }
+              };
+              connect(item_model, &GameListModel::RowsAdded, this, update_soon);
+              connect(item_model, &QAbstractItemModel::rowsRemoved, this, update_soon);
+
+          '@
+          $text = Swap-Text $text @'
+              library_model->SetFilter(filter_text, platform);
+
+          '@ @'
+              library_model->SetFilter(filter_text, platform, show_hidden_games);
+
+          '@
+          $text = Swap-Text $text @'
+          void GameList::PopupContextMenu(const QPoint& menu_location) {
+
+          '@ @'
+          void GameList::SetGameHidden(const QString& path, bool hidden) {
+              auto& games = UISettings::values.hidden_games;
+              const QString key = HiddenGameKey(path);
+              games.removeAll(key);
+              if (hidden) {
+                  games.append(key);
+              }
+              ApplyFilter();
+              if (show_hidden_games && result_count == 0) {
+                  // The last one is back in the library: go back there too.
+                  show_hidden_games = false;
+                  ApplyFilter();
+              }
+              emit SaveConfig();
+          }
+
+          void GameList::AddVisibilityActions(QMenu& menu) {
+              if (show_hidden_games || !UISettings::values.hidden_games.empty()) {
+                  QAction* view = menu.addAction(show_hidden_games
+                                                     ? OwnText("Back to the library", u"\uB77C\uC774\uBE0C\uB7EC\uB9AC\uB85C \uB3CC\uC544\uAC00\uAE30")
+                                                     : OwnText("Show hidden games", u"\uC228\uAE34 \uAC8C\uC784 \uBCF4\uAE30"));
+                  connect(view, &QAction::triggered, this, [this] {
+                      show_hidden_games = !show_hidden_games;
+                      ApplyFilter();
+                  });
+              }
+              QAction* duplicates = menu.addAction(
+                  OwnText("Show duplicates from the system drive only", u"\uC911\uBCF5 \uAC8C\uC784\uC740 C \uB4DC\uB77C\uC774\uBE0C \uAC83\uB9CC \uBCF4\uAE30"));
+              duplicates->setCheckable(true);
+              duplicates->setChecked(UISettings::values.hide_duplicate_games.GetValue());
+              connect(duplicates, &QAction::triggered, this, [this](bool checked) {
+                  UISettings::values.hide_duplicate_games = checked;
+                  ApplyFilter();
+                  m_currentView->viewport()->update();
+                  emit SaveConfig();
+              });
+          }
+
+          void GameList::PopupContextMenu(const QPoint& menu_location) {
+
+          '@
+          $text = Swap-Text $text @'
+              connect(add_directory, &QAction::triggered, this, &GameList::AddDirectory);
+              blank_menu.exec(position);
+
+          '@ @'
+              connect(add_directory, &QAction::triggered, this, &GameList::AddDirectory);
+              AddVisibilityActions(blank_menu);
+              blank_menu.exec(position);
+
+          '@
+          $text = Swap-Text $text @'
+              QAction* favorite = context_menu.addAction(tr("Add to favourites\tF"));
+
+          '@ @'
+              QAction* favorite = context_menu.addAction(tr("Add to favourites\tF"));
+              const QString game_file = QString::fromStdString(path);
+              const bool is_hidden = UISettings::values.hidden_games.contains(HiddenGameKey(game_file));
+              QAction* hide_game = context_menu.addAction(
+                  is_hidden ? OwnText("Unhide", u"\uC228\uAE30\uAE30 \uCDE8\uC18C")
+                            : OwnText("Hide from library", u"\uB77C\uC774\uBE0C\uB7EC\uB9AC\uC5D0\uC11C \uC228\uAE30\uAE30"));
+              connect(hide_game, &QAction::triggered, this,
+                      [this, game_file, is_hidden] { SetGameHidden(game_file, !is_hidden); });
+              AddVisibilityActions(context_menu);
+
+          '@
+          Save-Source $path $text
+
+          # The same language rule for the name of the hang marker switch.
+          $path = '../lichii/configuration/configure_dialog.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              const bool korean = UISettings::values.language.GetValue().starts_with("ko");
+
+          '@ @'
+              const std::string& own_language = UISettings::values.language.GetValue();
+              const bool korean = own_language.empty() ? QLocale().language() == QLocale::Korean
+                                                       : own_language.starts_with("ko");
+
+          '@
+          if (-not $text.Contains("#include <QLocale>`n")) {
+              $text = ([regex]'(?m)^#include <Q').Replace($text, "#include <QLocale>`n#include <Q", 1)
+          }
+          Save-Source $path $text
+          'hidden games applied'
           git diff --stat
 
       - name: Exclude build directories from Windows Defender
@@ -752,6 +1083,7 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-v2-v1-
             base650-v1-v1-
             base650-plus3-v1-
             base650-plus2-v1-
