@@ -3,8 +3,9 @@ name: nnk-build
 # Personal test builds: Windows PGO only, from upstream build-650 with later upstream fixes.
 # safe: Unicorn Academy's audio (#3912) and fixes outside the GPU and CPU emulation.
 # plus: safe, with CPU speedups and a few game and GPU fixes.
-# plusdiag2: plus, with GPU hang markers always on (#3634, widened here to every draw, dispatch,
-# clear, blit, copy and query copy), to name the work a device loss left unfinished.
+# plus2: plus, with large ASTC arrays decoded a few layers per submission (one submission for all of
+# them hung an RX 7600M XT in Ocarina of Time). EDEN_NX2_HANG_MARKERS=1 turns on the GPU hang markers
+# of #3634, widened here to every draw, dispatch, clear, blit, copy and query copy.
 # Only this one is built now; safe and plus are in an earlier commit.
 on:
   push:
@@ -27,7 +28,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: plusdiag2
+          - variant: plus2
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -77,18 +78,12 @@ jobs:
             (cd "$dir" && grep "  $n.diff$" sums | sha256sum -c -)
             git apply --verbose --exclude='src/tests/*' --exclude='*.md' "$dir/$n.diff"
           done
-          # The markers need no environment variable in this build.
-          device=src/video_core/vulkan_common/vulkan_device.cpp
-          grep -qF 'if (std::getenv("EDEN_NX2_HANG_MARKERS") != nullptr &&' "$device"
-          sed -i 's/if (std::getenv("EDEN_NX2_HANG_MARKERS") != nullptr &&/if (/' "$device"
-          grep -n -A 4 'EDEN_NX2_HANG_MARKERS: VK_AMD' "$device"
-          ! grep -qF 'getenv("EDEN_NX2_HANG_MARKERS")' "$device"
           # The log's version line names the variant; the release tag stays a plain build-N.
           sed -i "s/^set(GIT_DESC \${BUILD_VERSION})\$/set(GIT_DESC \"\${BUILD_VERSION}-650base-$VARIANT\")/" CMakeModules/GenerateSCMRev.cmake
           grep -F -- "-650base-$VARIANT" CMakeModules/GenerateSCMRev.cmake
           git diff --stat
 
-      - name: Mark every GPU command
+      - name: Split the ASTC decode and mark every GPU command
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -303,6 +298,73 @@ jobs:
           $text = Swap-Text $text "buffer_obj = buffer->Handle(), offset_base, offset,`n                              params](vk::CommandBuffer cmdbuf) {`n" "buffer_obj = buffer->Handle(), offset_base, offset, params,`n                              hashes = trace_draw_hashes](vk::CommandBuffer cmdbuf) {`n                const vk::Markers::Hint hint{hashes.first, hashes.second};`n"
           Save-Source $path $text
           'markers applied'
+
+          # Ocarina of Time's 1365x1365x90 terrain array: decoding all of its layers in one submission hung an
+          # RX 7600M XT. Whole uploads of large arrays now go layer by layer, a few layers per submission.
+          $path = 'renderer_vulkan/vk_compute_pass.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          void ASTCDecoderPass::Assemble(Image& image, const StagingBufferRef& map,
+                                         std::span<const VideoCommon::SwizzleParameters> swizzles) {
+
+          '@ @'
+          // The most RGBA8 one submission of a layered decode writes. Windows resets a GPU that takes over
+          // about two seconds for a submission.
+          constexpr u64 MaxDecodeBytesPerSubmit = u64{32} << 20;
+
+          [[nodiscard]] static u64 DecodedLayerBytes(const VideoCommon::ImageInfo& info, u32 skip) {
+              u64 bytes{};
+              for (u32 level = skip; level < static_cast<u32>(info.resources.levels); ++level) {
+                  bytes += u64{(std::max)(info.size.width >> level, 1U)} *
+                           (std::max)(info.size.height >> level, 1U) * 4;
+              }
+              return bytes;
+          }
+
+          void ASTCDecoderPass::Assemble(Image& image, const StagingBufferRef& map,
+                                         std::span<const VideoCommon::SwizzleParameters> swizzles) {
+              const u32 num_layers = static_cast<u32>(image.info.resources.layers);
+              const u64 total_bytes = DecodedLayerBytes(image.info, image.host_level_offset) * num_layers;
+              if (num_layers > 1 && total_bytes > MaxDecodeBytesPerSubmit) {
+                  static u32 logged{};
+                  if (logged++ < 16) {
+                      LOG_INFO(Render_Vulkan, "ASTC {}x{}x{} ({} MiB decoded) split over several submissions",
+                               image.info.size.width, image.info.size.height, num_layers, total_bytes >> 20);
+                  }
+                  std::vector<u32> all_layers(num_layers);
+                  for (u32 layer = 0; layer < num_layers; ++layer) {
+                      all_layers[layer] = layer;
+                  }
+                  AssembleLayers(image, map, swizzles, all_layers);
+                  return;
+              }
+
+          '@
+          $text = Swap-Text $text @'
+              for (size_t i = 0; i < target.layers.size(); ++i) {
+                  for (const VideoCommon::SwizzleParameters& swizzle : swizzles) {
+
+          '@ @'
+              const u64 decoded_layer_bytes = DecodedLayerBytes(info, skip);
+              u64 unsubmitted_bytes{};
+              for (size_t i = 0; i < target.layers.size(); ++i) {
+                  if (target.wait && unsubmitted_bytes != 0 &&
+                      unsubmitted_bytes + decoded_layer_bytes > MaxDecodeBytesPerSubmit) {
+                      const u64 submitted_tick = scheduler.CurrentTick();
+                      scheduler.Flush();
+                      // The layers still to come read `map` too: keep it until they are done.
+                      staging_buffer_pool.ExtendTick(submitted_tick);
+                      scheduler.Record([vk_pipeline](vk::CommandBuffer cmdbuf) {
+                          cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, vk_pipeline);
+                      });
+                      unsubmitted_bytes = 0;
+                  }
+                  unsubmitted_bytes += decoded_layer_bytes;
+                  for (const VideoCommon::SwizzleParameters& swizzle : swizzles) {
+
+          '@
+          Save-Source $path $text
+          'decode split applied'
           git diff --stat
 
       - name: Exclude build directories from Windows Defender
@@ -372,6 +434,7 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-plusdiag2-v1-
             base650-plusdiag-v1-
             base650-plus-v1-
             base650-
