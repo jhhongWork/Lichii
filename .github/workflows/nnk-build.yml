@@ -3,6 +3,8 @@ name: nnk-build
 # Personal test builds: Windows PGO only, from upstream build-650 with later upstream fixes.
 # safe: Unicorn Academy's audio (#3912) and fixes outside the GPU and CPU emulation.
 # plus: safe, with CPU speedups and a few game and GPU fixes.
+# plusdiag: plus, with the GPU hang markers of #3634 always on, to name the work a device loss
+# left unfinished. Only this one is built now; safe and plus are in the earlier commit.
 on:
   push:
     branches: [nnk-save-fix]
@@ -24,10 +26,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: safe
-            picks: 3912 3213 2599 2638 3852 3859 3873 4002
-          - variant: plus
-            picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899
+          - variant: plusdiag
+            picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M
@@ -69,12 +69,19 @@ jobs:
           cb6579b4fb8b3edb851ad7d0751dff4fabea0c88141478fd925aa0530fed456d  3330.diff
           4025b2ef0c43ce45fc14644901028a2834c043524dce38bb92697c1dc6ad8090  2385.diff
           433adc0e9e84adbf1b752832275b1a3eac13e299f1eb0984d35e07e6259152e6  3899.diff
+          fe8514a640ff5f9703a879c47e332709b6cdc6d7072f2d4d2eac2ab1e8599ecf  3634.diff
           EOF
           for n in $PICKS; do
             curl -fsSL --retry 3 -o "$dir/$n.diff" "https://github.com/zortos293/Lichii/pull/$n.diff"
             (cd "$dir" && grep "  $n.diff$" sums | sha256sum -c -)
             git apply --verbose --exclude='src/tests/*' --exclude='*.md' "$dir/$n.diff"
           done
+          # The markers need no environment variable in this build.
+          device=src/video_core/vulkan_common/vulkan_device.cpp
+          grep -qF 'if (std::getenv("EDEN_NX2_HANG_MARKERS") != nullptr &&' "$device"
+          sed -i 's/if (std::getenv("EDEN_NX2_HANG_MARKERS") != nullptr &&/if (/' "$device"
+          grep -n -A 4 'EDEN_NX2_HANG_MARKERS: VK_AMD' "$device"
+          ! grep -qF 'getenv("EDEN_NX2_HANG_MARKERS")' "$device"
           # The log's version line names the variant; the release tag stays a plain build-N.
           sed -i "s/^set(GIT_DESC \${BUILD_VERSION})\$/set(GIT_DESC \"\${BUILD_VERSION}-650base-$VARIANT\")/" CMakeModules/GenerateSCMRev.cmake
           grep -F -- "-650base-$VARIANT" CMakeModules/GenerateSCMRev.cmake
@@ -147,6 +154,7 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-plus-v1-
             base650-
             nnk-objects-v1-
 
