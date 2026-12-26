@@ -1,6 +1,8 @@
 name: nnk-build
 
-# Personal test build: Windows PGO only, with the nvmap change below applied before the build.
+# Personal test builds: Windows PGO only, from upstream build-650 with later upstream fixes.
+# safe: Unicorn Academy's audio (#3912) and fixes outside the GPU and CPU emulation.
+# plus: safe, with CPU speedups and a few game and GPU fixes.
 on:
   push:
     branches: [nnk-save-fix]
@@ -15,83 +17,68 @@ concurrency:
 
 jobs:
   windows:
-    name: Windows PGO test build
+    name: Windows PGO ${{ matrix.variant }}
     runs-on: windows-2022
     timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: safe
+            picks: 3912 3213 2599 2638 3852 3859 3873 4002
+          - variant: plus
+            picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M
     steps:
-      - name: Check out source
+      - name: Keep line endings as committed
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Check out build-650
         uses: actions/checkout@v5
         with:
+          repository: zortos293/Lichii
+          ref: 4c0e80cc9aa08c643a92ddb6eb5ec3df748049df
           persist-credentials: false
 
-      # A handle kept a strong reference to the process that shared its pages (#3476). A handle that
-      # outlived a library applet kept the applet's process alive, so its secure memory was never
-      # freed and the next applet launch ran out of memory (#3594). Remember the process without
-      # owning it: Open() fails once the process is gone, and its page table went with it.
-      - name: Apply the nvmap change
-        shell: python
-        run: |
-          from pathlib import Path
-
-          def edit(path, pairs):
-              p = Path(path)
-              text = p.read_bytes().decode("utf-8")
-              crlf = "\r\n" in text
-              text = text.replace("\r\n", "\n")
-              for old, new in pairs:
-                  assert text.count(old) == 1, (path, text.count(old), old)
-                  text = text.replace(old, new)
-              if crlf:
-                  text = text.replace("\n", "\r\n")
-              p.write_bytes(text.encode("utf-8"))
-
-          base = "src/core/hle/service/nvdrv/"
-          edit(base + "core/nvmap.h", [(
-              "        Kernel::KScopedAutoObject<Kernel::KProcess> device_share_owner;\n",
-              "        //! The process whose pages this handle shares. Not a reference: a handle can outlive the\n"
-              "        //! process, and must not keep its memory allocated.\n"
-              "        Kernel::KernelCore& kernel;\n"
-              "        Kernel::KProcess* device_share_process{};\n"
-              "        u64 device_share_process_id{};\n",
-          )])
-          edit(base + "core/nvmap.cpp", [
-              (
-                  "NvMap::Handle::Handle(Kernel::KernelCore& kernel, u64 size_, Id id_)\n"
-                  "    : size(size_), aligned_size(size), orig_size(size), id(id_), device_share_owner{kernel} {\n",
-                  "NvMap::Handle::Handle(Kernel::KernelCore& kernel_, u64 size_, Id id_)\n"
-                  "    : size(size_), aligned_size(size), orig_size(size), id(id_), kernel{kernel_} {\n",
-              ),
-              (
-                  "    if (device_share_owner.IsNotNull()) {\n"
-                  "        const auto result =\n"
-                  "            device_share_owner->GetPageTable().UnlockForDeviceAddressSpace(address, size);\n"
-                  "        ASSERT(result.IsSuccess());\n"
-                  "    }\n",
-                  "    // Open fails if the process was destroyed. The id tells a new process in the same slot apart.\n"
-                  "    if (device_share_process != nullptr && device_share_process->Open(kernel)) {\n"
-                  "        if (device_share_process->GetProcessId() == device_share_process_id) {\n"
-                  "            const auto result =\n"
-                  "                device_share_process->GetPageTable().UnlockForDeviceAddressSpace(address, size);\n"
-                  "            ASSERT(result.IsSuccess());\n"
-                  "        }\n"
-                  "        device_share_process->Close(kernel);\n"
-                  "    }\n",
-              ),
-          ])
-          edit(base + "devices/nvmap.cpp", [(
-              "        handle_description->device_share_owner.SetObject(process);\n",
-              "        handle_description->device_share_process = process;\n"
-              "        handle_description->device_share_process_id = process->GetProcessId();\n",
-          )])
-
-      - name: Show the change
+      # Upstream pull requests, pinned by checksum. Tests and documentation are left out.
+      - name: Apply the picked changes
         shell: bash
+        env:
+          PICKS: ${{ matrix.picks }}
+          VARIANT: ${{ matrix.variant }}
         run: |
-          git diff
-          ! grep -rn device_share_owner src
+          set -euo pipefail
+          dir=$(cygpath -u "$RUNNER_TEMP")/picks
+          mkdir "$dir"
+          cat > "$dir/sums" <<'EOF'
+          0160fca39f5cfbaa539f3f0d8f370246707fc2c1e4dd347d16822d31b992c836  3912.diff
+          7d9ca19ec451601d2435da205d560817294385177e8a2fccea0f9cb278f96875  3213.diff
+          991434f38a5771b0ef8c94f1a3d4b3f157e0bb4df541c61ae9a1ec39ed97eec6  2599.diff
+          065386a1b13da6d4ae25c281b55591f9a1ae83f2156e7cff0ae79b99d442624c  2638.diff
+          f0908b338f56702621063e63991cb440b3954155d20f64923976f544543ad71c  3852.diff
+          d7750d17ea22950763bd4ddfd34384e85aedc85beb032b9c52b3d5a3f5c74b77  3859.diff
+          205407c5174169282cb1f3755abbb0f8a7f6601d17bf09265d939d26766c4d80  3873.diff
+          04c2b5de06f0488ec498bb0548863343d9478b05efcf8a3fedce777f33875e48  4002.diff
+          de01c44707e43f3647c4b4c4640009bedd9bd7eca78cb7124563f9aedd9f2b82  3798.diff
+          9280aaef93f406773e7032c5e1f9a93cf161a1649de0608190199c0e960b9cea  3756.diff
+          b2f6120939fd43c388e47d42aaa4c8a84b17e2a0dee62a27800245a708226d41  3871.diff
+          bd50e12416f4773666cf832d2c248deee95d75e5f573ce02fa00d4b0730cc61b  3602.diff
+          cb6579b4fb8b3edb851ad7d0751dff4fabea0c88141478fd925aa0530fed456d  3330.diff
+          4025b2ef0c43ce45fc14644901028a2834c043524dce38bb92697c1dc6ad8090  2385.diff
+          433adc0e9e84adbf1b752832275b1a3eac13e299f1eb0984d35e07e6259152e6  3899.diff
+          EOF
+          for n in $PICKS; do
+            curl -fsSL --retry 3 -o "$dir/$n.diff" "https://github.com/zortos293/Lichii/pull/$n.diff"
+            (cd "$dir" && grep "  $n.diff$" sums | sha256sum -c -)
+            git apply --verbose --exclude='src/tests/*' --exclude='*.md' "$dir/$n.diff"
+          done
+          # The log's version line names the variant; the release tag stays a plain build-N.
+          sed -i "s/^set(GIT_DESC \${BUILD_VERSION})\$/set(GIT_DESC \"\${BUILD_VERSION}-650base-$VARIANT\")/" CMakeModules/GenerateSCMRev.cmake
+          grep -F -- "-650base-$VARIANT" CMakeModules/GenerateSCMRev.cmake
+          git diff --stat
 
       - name: Exclude build directories from Windows Defender
         shell: pwsh
@@ -157,8 +144,11 @@ jobs:
             .cache/cpm
             .ccache
             .lto-cache
-          key: nnk-objects-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: nnk-objects-v1-
+          key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            base650-${{ matrix.variant }}-v1-
+            base650-
+            nnk-objects-v1-
 
       - name: Configure
         shell: bash
@@ -190,12 +180,10 @@ jobs:
             -DENABLE_QT_TRANSLATION=ON \
             -DLICHII_USE_BUNDLED_SDL3=ON \
             -DENABLE_UPDATE_CHECKER=ON \
-            -DLICHII_BUILD_TAG=nightly \
-            "-DLICHII_BUILD_LABEL=NNK save fix test" \
-            -DLICHII_BUG_REPORT_URL= \
+            -DLICHII_BUILD_TAG=build-817 \
             -DLICHII_USE_PENDING_RELEASE_NOTES=OFF \
             -DLICHII_BUILD_PLATFORM=windows-x86_64-pgo \
-            -DUSE_DISCORD_PRESENCE=ON \
+            -DUSE_DISCORD_PRESENCE=OFF \
             -DUSE_CCACHE=ON \
             -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
             -DCMAKE_JOB_POOLS:STRING=link=1 \
@@ -230,7 +218,7 @@ jobs:
             .cache/cpm
             .ccache
             .lto-cache
-          key: nnk-objects-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Package
         shell: pwsh
@@ -244,7 +232,7 @@ jobs:
       - name: Upload
         uses: actions/upload-artifact@v7
         with:
-          name: lichii-windows-x86_64-pgo-nnk
+          name: lichii-650base-${{ matrix.variant }}
           path: build/release/bin/
           if-no-files-found: error
           retention-days: 14
