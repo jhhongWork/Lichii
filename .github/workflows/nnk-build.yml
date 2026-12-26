@@ -12,6 +12,7 @@ name: nnk-build
 # v2: v1, with favourites first in the library.
 # v3: v2, with games that can be hidden, and one copy shown of a game that is on two drives.
 # v4: v3, with later upstream speedups (shader translation, CPU code) and crash fixes.
+# v5: v4, with Mario Kart World's terrain and water maps from upstream's #3595.
 # Only this one is built now; the others are in earlier commits.
 on:
   push:
@@ -34,8 +35,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v4
-            later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889
+          - variant: v5
+            later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -1047,6 +1048,10 @@ jobs:
           9c078c0731cc42ae7f905a223b6d5806dc7400b8393ea375a95b9a7e177a31d7  3853.diff
           ffdc7d8b9469931e0ac4befe42f2046670c36e89d22a4c7d818687081970e37e  3877.diff
           d690c054e47c367c3b7259d28ba3a77ad12a4e21bb95678e71a2170df19326d8  3889.diff
+          a6e964a52f5647236e551cae4878178f0917dab3b4bab4d615ef8a1b3a10afa8  3492.diff
+          46366a48bffc095b00c8e7562a5ec300d969be4c620bcf821143abb5dbd06b94  3729.diff
+          25d0095c1a43bdce3296b7efaa0b20964f28126af2075ba8c51a1aa77d6fc0b6  3825.diff
+          7cae0ddd52bb18681c6f3e84d146c086efa0ada55cbb5fb8ef1ea89f0b9cc930  3828.diff
           EOF
           for n in $PICKS; do
             curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$dir/$n.diff" "https://github.com/zortos293/Lichii/pull/$n.diff"
@@ -1054,6 +1059,193 @@ jobs:
             git apply --verbose --exclude='src/tests/*' --exclude='*.md' "$dir/$n.diff"
             sleep 1
           done
+          # The part of #3595 that lets Mario Kart World map its terrain and water; the rest is left out.
+          cat > "$dir/mkw.diff" <<'EOF'
+          diff --git a/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp b/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp
+          index 77671f73d6f..ad5a3f5bd68 100644
+          --- a/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp
+          +++ b/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp
+          @@ -35,6 +35,7 @@
+           #include "video_core/memory_manager.h"
+           #include "video_core/nx2.h"
+           #include "video_core/rasterizer_interface.h"
+          +#include "video_core/renderer_base.h"
+           
+           namespace Service::Nvidia::Devices {
+           
+          @@ -162,8 +163,8 @@ NvResult nvhost_as_gpu::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> i
+                               [this](u64 gpu_address, u64 cpu_address, u64 size) {
+                                   Nx2BackSparse(gpu_address, cpu_address, size);
+                               },
+          -                    [this](u64 gpu_address, u64 cpu_address, u64 size) {
+          -                        Nx2SparseTile(gpu_address, cpu_address, size);
+          +                    [this](u64 gpu_address, u64 cpu_address, u64 size, bool publish) {
+          +                        Nx2SparseTile(gpu_address, cpu_address, size, publish);
+                               });
+                       }
+                       return result;
+          @@ -445,7 +446,7 @@ void nvhost_as_gpu::Nx2BackSparse(u64 gpu_address, u64 cpu_address, u64 size) {
+               smmu.Map(device, cpu_address, size, session->asid, true);
+           }
+           
+          -void nvhost_as_gpu::Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size) {
+          +void nvhost_as_gpu::Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size, bool publish) {
+               DAddr device{};
+               std::optional<Core::Asid> asid{};
+               {
+          @@ -469,11 +470,10 @@ void nvhost_as_gpu::Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size) {
+               }
+               auto& smmu = system.Host1x().MemoryManager();
+               system.GPU().MapInOrder(
+          -        gpu_address, size, [&smmu, device, cpu_address, size, asid = *asid] {
+          -            smmu.Unmap(device, size);
+          -            if (cpu_address != 0) {
+          -                smmu.Map(device, cpu_address, size, asid, true);
+          -            }
+          +        gpu_address, size, [&smmu, &gpu = system.GPU(), device, cpu_address, size, asid = *asid,
+          +                            publish] {
+          +            auto* writer = publish ? gpu.Renderer().ReadRasterizer() : nullptr;
+          +            RemapSparseTile(smmu, writer, device, cpu_address, size, asid);
+                   });
+           }
+           
+          diff --git a/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.h b/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.h
+          index 5bb9c71b979..505ed060731 100644
+          --- a/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.h
+          +++ b/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.h
+          @@ -21,6 +21,7 @@
+           #include "common/swap.h"
+           #include "core/hle/service/nvdrv/core/nvmap.h"
+           #include "core/hle/service/nvdrv/devices/nvdevice.h"
+          +#include "video_core/cache_types.h"
+           
+           namespace Tegra {
+           class MemoryManager;
+          @@ -45,6 +46,17 @@ enum class MappingFlags : u32 {
+           };
+           DECLARE_ENUM_FLAG_OPERATORS(MappingFlags);
+           
+          +inline void RemapSparseTile(auto& smmu, auto* writer, DAddr device, u64 cpu_address, u64 size,
+          +                            const auto& asid) {
+          +    if (writer) {
+          +        writer->FlushRegion(device, size, VideoCommon::CacheType::TextureCache);
+          +    }
+          +    smmu.Unmap(device, size);
+          +    if (cpu_address != 0) {
+          +        smmu.Map(device, cpu_address, size, asid, true);
+          +    }
+          +}
+          +
+           class nvhost_as_gpu final : public nvdevice {
+           public:
+               explicit nvhost_as_gpu(Core::System& system_, Module& module, NvCore::Container& core);
+          @@ -245,7 +257,7 @@ class nvhost_as_gpu final : public nvdevice {
+               void Nx2Sparse(u64 gpu_address, u64 size, bool create);
+               void Nx2BackSparse(u64 gpu_address, u64 cpu_address, u64 size);
+               // A tile of a sparse region (nx2:gpu 216): its device pages show process memory, or nothing.
+          -    void Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size);
+          +    void Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size, bool publish);
+               std::map<u64, std::pair<u64, DAddr>> nx2_sparse_ranges; ///< GPU address -> (size, device)
+           };
+           
+          diff --git a/src/core/hle/service/nvdrv/devices/nx2_stub_device.h b/src/core/hle/service/nvdrv/devices/nx2_stub_device.h
+          index c06c900a061..cfeceaef1b9 100644
+          --- a/src/core/hle/service/nvdrv/devices/nx2_stub_device.h
+          +++ b/src/core/hle/service/nvdrv/devices/nx2_stub_device.h
+          @@ -88,7 +88,7 @@ class Nx2GpuMemoryRegistry {
+               using BackListener = std::function<void(u64 gpu_address, u64 cpu_address, u64 size)>;
+               /// A tile of a sparse region shows process memory [cpu_address, +size), or reads zero again
+               /// (cpu_address 0).
+          -    using TileListener = std::function<void(u64 gpu_address, u64 cpu_address, u64 size)>;
+          +    using TileListener = std::function<void(u64 gpu_address, u64 cpu_address, u64 size, bool publish)>;
+           
+               static Nx2GpuMemoryRegistry& Get() {
+                   static Nx2GpuMemoryRegistry registry;
+          @@ -265,8 +265,8 @@ class Nx2GpuMemoryRegistry {
+               // shows the process memory at cpu_address, the game's own memory (sub 101), or with
+               // cpu_address 0 it is unmapped and reads zero. The GPU mapping stays as it is; only the
+               // region's device pages change, in GPU-thread order.
+          -    void MapSparseTile(u64 gpu_address, u64 cpu_address, u64 size) {
+          -        NotifyListeners(&Listeners::tile, gpu_address, cpu_address, size);
+          +    void MapSparseTile(u64 gpu_address, u64 cpu_address, u64 size, bool publish = false) {
+          +        NotifyListeners(&Listeners::tile, gpu_address, cpu_address, size, publish);
+               }
+           
+               void AddListener(const void* owner, Listener listener, UnmapListener unmap_listener,
+          diff --git a/src/core/hle/service/nx2_gsv.h b/src/core/hle/service/nx2_gsv.h
+          index da28227bc07..5c07c10fb40 100644
+          --- a/src/core/hle/service/nx2_gsv.h
+          +++ b/src/core/hle/service/nx2_gsv.h
+          @@ -840,12 +840,16 @@ class INx2GpuSession final : public ServiceFramework<INx2GpuSession> {
+                   }
+                   if (last > first) {
+                       if (const auto region = m_sparse_regions.find(first); region != m_sparse_regions.end()) {
+          -                m_tile_bytes -= Core::Memory::LICHII_PAGESIZE *
+          -                                static_cast<u64>(std::count(region->second.tile_pages.begin(),
+          -                                                            region->second.tile_pages.end(), true));
+          +                auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
+          +                const auto& pages = region->second.tile_pages;
+          +                const auto mapped = static_cast<u64>(std::count(pages.begin(), pages.end(), true));
+          +                if (region->second.gpu_only && mapped != 0) {
+          +                    registry.MapSparseTile(first, 0, region->second.size, true);
+          +                }
+          +                m_tile_bytes -= Core::Memory::LICHII_PAGESIZE * mapped;
+                           m_sparse_regions.erase(region);
+                           Tegra::Nx2SparseRegionDestroyed(first);
+          -                Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DestroySparse(first, last - first + 1);
+          +                registry.DestroySparse(first, last - first + 1);
+                       } else {
+                           Nvidia::Devices::Nx2GpuMemoryRegistry::Get().Unmap(first, last - first + 1);
+                       }
+          @@ -1334,6 +1338,17 @@ class INx2GpuSession final : public ServiceFramework<INx2GpuSession> {
+               u64 m_destroy_leftovers{}; ///< GPU ranges 102 unmapped besides the memory's own address
+               u64 m_tile_bytes{}; ///< Sparse region pages a tile maps right now
+           
+          +    bool IsWorldMapStaging(const SparseRegion& region, const SparseMapRequest& request) const {
+          +        if (!region.gpu_only || request.memory_handle == 0 || request.no_write ||
+          +            !request.cacheable || request.kind == request.fallback_kind ||
+          +            request.size != region.size || request.size % Tegra::Nx2SparseTileSize != 0 ||
+          +            region.blocks.size() != 1 || region.blocks.front() != BlockEmpty) {
+          +            return false;
+          +        }
+          +        const auto* const process = system.ApplicationProcess();
+          +        return process && process->GetProgramId() == Settings::MarioKartWorldProgramId;
+          +    }
+          +
+               void ApplySparseMapRequest(const SparseMapRequest& request) {
+                   ++m_tile_requests;
+                   if (request.size == 0) {
+          @@ -1357,7 +1372,9 @@ class INx2GpuSession final : public ServiceFramework<INx2GpuSession> {
+                           region = &it->second;
+                       }
+                   }
+          -        if (const auto gpu_only = GpuOnlyRegionOf(gpu_address, size)) {
+          +        const bool publish = region && region->gpu_only && region->tiles;
+          +        if (const auto gpu_only = GpuOnlyRegionOf(gpu_address, size);
+          +            gpu_only && !publish && (!region || !IsWorldMapStaging(*region, request))) {
+                       ApplyGpuOnlyRequest(*gpu_only, request);
+                       return;
+                   }
+          @@ -1366,7 +1383,7 @@ class INx2GpuSession final : public ServiceFramework<INx2GpuSession> {
+                       LOG_DEBUG(Service, "nx2:gpu 216 unmap [{:#x}, +{:#x}]", gpu_address, size);
+                       if (region != nullptr) {
+                           Tegra::Nx2SparseTilesMapped(start, gpu_address - start, size, false);
+          -                registry.MapSparseTile(gpu_address, 0, size);
+          +                registry.MapSparseTile(gpu_address, 0, size, publish);
+                           MarkTiles(*region, gpu_address - start, size, false);
+                       } else {
+                           registry.Unmap(gpu_address, size);
+          @@ -1403,7 +1420,7 @@ class INx2GpuSession final : public ServiceFramework<INx2GpuSession> {
+                       Tegra::Nx2SparseBlockWritten(start, block);
+                   }
+                   Tegra::Nx2SparseTilesMapped(start, gpu_address - start, size, true);
+          -        registry.MapSparseTile(gpu_address, cpu_address, size);
+          +        registry.MapSparseTile(gpu_address, cpu_address, size, publish);
+                   MarkTiles(*region, gpu_address - start, size, true);
+               }
+           
+          EOF
+          git apply --verbose "$dir/mkw.diff"
           git diff --stat
 
       - name: Exclude build directories from Windows Defender
@@ -1123,6 +1315,7 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-v4-v1-
             base650-v3-v1-
             base650-v2-v1-
             base650-v1-v1-
@@ -1130,7 +1323,6 @@ jobs:
             base650-plus2-v1-
             base650-plus-v1-
             base650-
-            nnk-objects-v1-
 
       - name: Configure
         shell: bash
