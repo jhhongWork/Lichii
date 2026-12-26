@@ -3,8 +3,9 @@ name: nnk-build
 # Personal test builds: Windows PGO only, from upstream build-650 with later upstream fixes.
 # safe: Unicorn Academy's audio (#3912) and fixes outside the GPU and CPU emulation.
 # plus: safe, with CPU speedups and a few game and GPU fixes.
-# plusdiag: plus, with the GPU hang markers of #3634 always on, to name the work a device loss
-# left unfinished. Only this one is built now; safe and plus are in the earlier commit.
+# plusdiag2: plus, with GPU hang markers always on (#3634, widened here to every draw, dispatch,
+# clear, blit, copy and query copy), to name the work a device loss left unfinished.
+# Only this one is built now; safe and plus are in an earlier commit.
 on:
   push:
     branches: [nnk-save-fix]
@@ -26,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: plusdiag
+          - variant: plusdiag2
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -85,6 +86,223 @@ jobs:
           # The log's version line names the variant; the release tag stays a plain build-N.
           sed -i "s/^set(GIT_DESC \${BUILD_VERSION})\$/set(GIT_DESC \"\${BUILD_VERSION}-650base-$VARIANT\")/" CMakeModules/GenerateSCMRev.cmake
           grep -F -- "-650base-$VARIANT" CMakeModules/GenerateSCMRev.cmake
+          git diff --stat
+
+      - name: Mark every GPU command
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $root = (Get-Location).Path
+          function Read-Source($path) { [IO.File]::ReadAllText("$root/src/video_core/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$root/src/video_core/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+
+          # Every GPU command in the wrapper: a marker when the command processor reaches it and another when
+          # it finishes, in its own slot, with the source line that recorded it.
+          $path = 'vulkan_common/vulkan_wrapper.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text "#include <array>`n#include <exception>`n" "#include <array>`n#include <atomic>`n#include <exception>`n"
+          $text = Swap-Text $text "#include <span>`n#include <type_traits>`n" "#include <source_location>`n#include <span>`n#include <type_traits>`n"
+          $text = Swap-Text $text "class CommandBuffer {`npublic:`n" @'
+          namespace Markers {
+          constexpr u32 Count = 1U << 16;
+          constexpr VkDeviceSize BufferSize = VkDeviceSize{Count} * 2 * sizeof(u32);
+
+          struct Item {
+              const char* op{};
+              const char* file{};
+              u32 line{};
+              VkCommandBuffer cmdbuf{};
+              std::array<u64, 2> hashes{};
+              std::array<u32, 3> size{};
+          };
+
+          inline std::atomic<VkBuffer> g_marker_buffer{};
+          inline std::atomic<u32> g_marker_id{};
+          inline std::vector<Item> g_marker_items;
+          inline thread_local std::array<u64, 2> t_marker_hashes{};
+
+          inline void Enable(VkBuffer marker_buffer) {
+              g_marker_items.resize(Count);
+              g_marker_buffer.store(marker_buffer, std::memory_order_release);
+          }
+
+          inline void Disable() {
+              g_marker_buffer.store(VkBuffer{}, std::memory_order_release);
+          }
+
+          /// Names the shaders of the commands recorded on this thread while it lives.
+          class Hint {
+          public:
+              explicit Hint(u64 first, u64 second) noexcept {
+                  t_marker_hashes = {first, second};
+              }
+              ~Hint() {
+                  t_marker_hashes = {};
+              }
+              Hint(const Hint&) = delete;
+              Hint& operator=(const Hint&) = delete;
+          };
+
+          class Scope {
+          public:
+              explicit Scope(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const char* op,
+                             std::source_location where, std::array<u32, 3> size) noexcept
+                  : dld{dispatch}, cmdbuf{command_buffer},
+                    target{g_marker_buffer.load(std::memory_order_acquire)} {
+                  if (target == VkBuffer{}) {
+                      return;
+                  }
+                  id = g_marker_id.fetch_add(1, std::memory_order_relaxed) + 1;
+                  g_marker_items[id % Count] = Item{op,     where.file_name(), where.line(),
+                                                    cmdbuf, t_marker_hashes,   size};
+                  dld.vkCmdWriteBufferMarkerAMD(cmdbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, target,
+                                                VkDeviceSize{id % Count} * 2 * sizeof(u32), id);
+              }
+              ~Scope() {
+                  if (target == VkBuffer{}) {
+                      return;
+                  }
+                  dld.vkCmdWriteBufferMarkerAMD(cmdbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, target,
+                                                VkDeviceSize{id % Count} * 2 * sizeof(u32) + sizeof(u32),
+                                                id);
+              }
+              Scope(const Scope&) = delete;
+              Scope& operator=(const Scope&) = delete;
+
+          private:
+              const DeviceDispatch& dld;
+              VkCommandBuffer cmdbuf;
+              VkBuffer target;
+              u32 id{};
+          };
+          } // namespace Markers
+
+          class CommandBuffer {
+          public:
+
+          '@
+          $extent = 'regions.size() != 0 ? regions.data()->imageExtent.width : 0U, regions.size() != 0 ? regions.data()->imageExtent.height : 0U'
+          $commands = [ordered]@{
+              BeginRenderPass          = 'renderpass_bi.renderArea.extent.width, renderpass_bi.renderArea.extent.height, 0U'
+              EndRenderPass            = '0U, 0U, 0U'
+              ResetQueryPool           = 'first, count, 0U'
+              Draw                     = 'vertex_count, instance_count, first_vertex'
+              DrawIndexed              = 'index_count, instance_count, first_index'
+              DrawIndirect             = 'draw_count, stride, 0U'
+              DrawIndexedIndirect      = 'draw_count, stride, 0U'
+              DrawMeshTasksEXT         = 'group_count_x, group_count_y, group_count_z'
+              DrawIndirectCount        = 'draw_count, stride, 0U'
+              DrawIndexedIndirectCount = 'draw_count, stride, 0U'
+              DrawIndirectByteCountEXT = 'instance_count, stride, 0U'
+              ClearAttachments         = 'attachments.size(), rects.size(), 0U'
+              ClearColorImage          = 'ranges.size(), 0U, 0U'
+              ClearDepthStencilImage   = 'ranges.size(), 0U, 0U'
+              BlitImage                = 'regions.size(), 0U, 0U'
+              ResolveImage             = 'regions.size(), 0U, 0U'
+              Dispatch                 = 'x, y, z'
+              DispatchIndirect         = '0U, 0U, 0U'
+              CopyBufferToImage        = "regions.size(), $extent"
+              CopyBuffer               = 'regions.size(), regions.size() != 0 ? static_cast<u32>(regions.data()->size) : 0U, 0U'
+              CopyImage                = 'regions.size(), regions.size() != 0 ? regions.data()->extent.width : 0U, regions.size() != 0 ? regions.data()->extent.height : 0U'
+              CopyImageToBuffer        = "regions.size(), $extent"
+              CopyQueryPoolResults     = 'first_query, query_count, flags'
+              FillBuffer               = 'static_cast<u32>(size), data, 0U'
+              UpdateBuffer             = 'static_cast<u32>(data_size), 0U, 0U'
+          }
+          foreach ($name in $commands.Keys) {
+              $pattern = "(?s)(    void $name\()([^{}]*?)\)( const noexcept| const| noexcept|) \{\n(        dld->vkCmd$name\()"
+              $found = [regex]::Matches($text, $pattern)
+              if ($found.Count -ne 1) { throw "$name found $($found.Count) times" }
+              $m = $found[0]
+              $comma = if ($m.Groups[2].Value.Trim()) { ', ' } else { '' }
+              $new = $m.Groups[1].Value + $m.Groups[2].Value + $comma +
+                  'std::source_location where = std::source_location::current())' + $m.Groups[3].Value + " {`n" +
+                  "        const Markers::Scope marker{*dld, handle, `"$name`", where, {$($commands[$name])}};`n" +
+                  $m.Groups[4].Value
+              $text = $text.Substring(0, $m.Index) + $new + $text.Substring($m.Index + $m.Length)
+          }
+          Save-Source $path $text
+
+          # The markers of #3634 give way to these. Its hashes become the hint.
+          $path = 'renderer_vulkan/vk_scheduler.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text "        const bool marked = hang_marker_buffer != VK_NULL_HANDLE;`n" "        const vk::Markers::Hint hint{hash, fragment_hash};`n        constexpr bool marked = false;`n"
+          Save-Source $path $text
+
+          $path = 'renderer_vulkan/vk_scheduler.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text "    hang_marker_buffer = buffer;`n" "    hang_marker_buffer = buffer;`n    vk::Markers::Enable(buffer);`n"
+          $text = Swap-Text $text "void Scheduler::ReportHangMarkers() const {`n" @'
+          void Scheduler::ReportHangMarkers() const {
+              {
+                  namespace Markers = vk::Markers;
+                  const u32 newest = Markers::g_marker_id.load();
+                  const u32 oldest_kept = newest > Markers::Count ? newest - Markers::Count + 1 : 1;
+                  std::vector<u32> reached_ids;
+                  std::vector<u32> queued_ids;
+                  std::vector<u32> finished_ids;
+                  for (u32 id = oldest_kept; id <= newest; ++id) {
+                      const size_t slot = size_t{id % Markers::Count} * 2;
+                      if (hang_marker_values[slot + 1] == id) {
+                          finished_ids.push_back(id);
+                      } else if (hang_marker_values[slot] == id) {
+                          reached_ids.push_back(id);
+                      } else {
+                          queued_ids.push_back(id);
+                      }
+                  }
+                  LOG_CRITICAL(Render_Vulkan,
+                               "GPU work: {} recorded, of the last {}: {} finished, {} reached but not "
+                               "finished, {} not reached",
+                               newest, newest - oldest_kept + 1, finished_ids.size(), reached_ids.size(),
+                               queued_ids.size());
+                  const auto log_item = [](u32 id, const char* progress) {
+                      const Markers::Item& item = Markers::g_marker_items[id % Markers::Count];
+                      std::string_view file{item.file != nullptr ? item.file : ""};
+                      if (const size_t slash = file.find_last_of("/\\"); slash != std::string_view::npos) {
+                          file.remove_prefix(slash + 1);
+                      }
+                      LOG_CRITICAL(Render_Vulkan,
+                                   "GPU work {} {}: {} at {}:{} size {}/{}/{} s1:{:016x} s5:{:016x} "
+                                   "cmdbuf {:x}",
+                                   id, progress, item.op != nullptr ? item.op : "", file, item.line,
+                                   item.size[0], item.size[1], item.size[2], item.hashes[0], item.hashes[1],
+                                   reinterpret_cast<uintptr_t>(item.cmdbuf));
+                  };
+                  for (size_t i = 0; i < reached_ids.size() && i < 64; ++i) {
+                      log_item(reached_ids[i], "REACHED, NOT FINISHED");
+                  }
+                  for (size_t i = 0; i < queued_ids.size() && i < 32; ++i) {
+                      log_item(queued_ids[i], "not reached");
+                  }
+                  for (size_t i = finished_ids.size() > 48 ? finished_ids.size() - 48 : 0;
+                       i < finished_ids.size(); ++i) {
+                      log_item(finished_ids[i], "finished");
+                  }
+              }
+
+          '@
+          Save-Source $path $text
+
+          $path = 'renderer_vulkan/vk_rasterizer.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text "                .size = 2 * sizeof(u32),`n" "                .size = vk::Markers::BufferSize,`n"
+          $text = Swap-Text $text "reinterpret_cast<const u32*>(mapped.data()), 2});" "reinterpret_cast<const u32*>(mapped.data()),`n                                 size_t{vk::Markers::Count} * 2});"
+          $text = Swap-Text $text "        g_hang_marker_report = nullptr;`n" "        g_hang_marker_report = nullptr;`n        vk::Markers::Disable();`n"
+          $text = Swap-Text $text "[this, groups = draw.params.num_vertices](vk::CommandBuffer cmdbuf)" "[this, groups = draw.params.num_vertices, hashes = trace_draw_hashes](vk::CommandBuffer cmdbuf)"
+          $text = Swap-Text $text "[this, groups = draw_params.num_vertices](vk::CommandBuffer cmdbuf)" "[this, groups = draw_params.num_vertices, hashes = trace_draw_hashes](vk::CommandBuffer cmdbuf)"
+          $text = Swap-Text $text "cmdbuf.DrawMeshTasksEXT(groups, 1, 1);" "const vk::Markers::Hint hint{hashes.first, hashes.second};`n                cmdbuf.DrawMeshTasksEXT(groups, 1, 1);" 2
+          $text = Swap-Text $text "buffer_obj = buffer->Handle(), offset_base, offset,`n                              params](vk::CommandBuffer cmdbuf) {`n" "buffer_obj = buffer->Handle(), offset_base, offset, params,`n                              hashes = trace_draw_hashes](vk::CommandBuffer cmdbuf) {`n                const vk::Markers::Hint hint{hashes.first, hashes.second};`n"
+          Save-Source $path $text
+          'markers applied'
           git diff --stat
 
       - name: Exclude build directories from Windows Defender
@@ -154,6 +372,7 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-plusdiag-v1-
             base650-plus-v1-
             base650-
             nnk-objects-v1-
