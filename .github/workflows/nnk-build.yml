@@ -16,6 +16,8 @@ name: nnk-build
 # v6: v5, with save states: a test build. They are upstream's #3512 as first proposed, its review fixes
 # and five later fixes, fitted to build-650 in savestate-650base.diff beside this file.
 # v6e: states also keep the nx2:syncpt slot events, so a Mario Kart World state loads after a restart.
+# v6f: v6e, with #4130, #4005 and our own edits: image uploads leave out a stream buffer that the CPU fills
+# slowly (a GPU in a USB4 dock), the library search finds Korean and numbers, two hide-game fixes.
 # Only this one is built now; the others are in earlier commits.
 on:
   push:
@@ -38,7 +40,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v6e
+          - variant: v6f
             later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
@@ -1335,6 +1337,249 @@ jobs:
           'syncpt event edits applied'
           git diff --stat -- src/core/hle/service/nx2_gsv.h
 
+      # Later upstream pull requests, pinned like the ones above, and our own edits.
+      - name: Apply the reviewed fixes
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=$(cygpath -u "$RUNNER_TEMP")/reviewed
+          mkdir "$dir"
+          cat > "$dir/sums" <<'EOF'
+          a1b642f5e902fb3fc019c3f2040fe64f62fc19672f6c653c92f078d7594f7b67  4130.diff
+          cfccefef57fba75488a4a4e5d979432c08ef30cac2d55caebaab5051a82f2e16  4005.diff
+          EOF
+          for n in 4130 4005; do
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$dir/$n.diff" "https://github.com/zortos293/Lichii/pull/$n.diff"
+            (cd "$dir" && grep "  $n.diff$" sums | sha256sum -c -)
+            git apply --verbose --exclude='src/dynarmic/tests/*' --exclude='tools/nx2/*' "$dir/$n.diff"
+          done
+
+      - name: Speed up image uploads over a dock, fix the library search
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/video_core/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/video_core/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+          # A GPU behind a USB4 or Thunderbolt link takes CPU writes into its own memory at about 400 MiB/s. Image
+          # uploads then go through host memory, which the GPU reads by itself.
+          $path = 'renderer_vulkan/vk_staging_buffer_pool.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text "    StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false);`n    void FreeDeferred(StagingBufferRef& ref) noexcept;`n" @'
+              StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false);
+
+              /// An upload that is copied to an image or read by a decode pass. Where the CPU fills the
+              /// stream buffer slowly, all but the small ones take a staging buffer in host memory.
+              StagingBufferRef RequestImageUpload(size_t size, bool deferred = false);
+
+              void FreeDeferred(StagingBufferRef& ref) noexcept;
+
+          '@
+          $text = Swap-Text $text "    VkDeviceSize stream_buffer_size;`n`n    StreamRing<NUM_SYNCS> stream_ring;`n" @'
+              VkDeviceSize stream_buffer_size;
+              /// The CPU fills the stream buffer's memory slowly (see MeasureStreamWrites).
+              bool slow_stream_writes{};
+
+              /// The pooled buffer of the last image upload. Its copy is recorded after the guest memory is
+              /// read into it, and that read can submit: it stays busy until the next image upload.
+              void StampImageUpload() noexcept;
+              bool image_upload_open{};
+              u32 image_upload_level{};
+              u64 image_upload_index{};
+
+              StreamRing<NUM_SYNCS> stream_ring;
+
+          '@
+          Save-Source $path $text
+
+          $path = 'renderer_vulkan/vk_staging_buffer_pool.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text "#include <algorithm>`n#include <atomic>`n#include <initializer_list>`n" "#include <algorithm>`n#include <array>`n#include <atomic>`n#include <chrono>`n#include <cstdlib>`n#include <cstring>`n#include <initializer_list>`n"
+          $text = Swap-Text $text "} // Anonymous namespace`n`nStagingBufferPool::StagingBufferPool(" @'
+
+          // The stream buffer prefers device local host visible memory. Behind a USB4 or Thunderbolt link
+          // the CPU fills that slowly: an RX 7600M XT in a USB4 dock takes 417 MiB/s there, where host
+          // memory takes 20000 MiB/s and the GPU then reads it at 2700 MiB/s by itself. A 1080p video
+          // frame held the GPU thread for 7.4 ms that way (0.4 ms on the same machine's integrated GPU).
+          // EDEN_NX2_SLOW_STREAM: unset measures the stream buffer, 0 leaves everything as it was, 1 sends
+          // image uploads through host memory without measuring, 2 puts the stream buffer itself in host
+          // memory instead.
+          enum class SlowStream { Measure, Off, ImageUploads, HostStream };
+
+          SlowStream ReadSlowStreamSwitch() {
+              const char* const value = std::getenv("EDEN_NX2_SLOW_STREAM");
+              if (value == nullptr) {
+                  return SlowStream::Measure;
+              }
+              switch (value[0]) {
+              case '0':
+                  return SlowStream::Off;
+              case '1':
+                  return SlowStream::ImageUploads;
+              case '2':
+                  return SlowStream::HostStream;
+              default:
+                  return SlowStream::Measure;
+              }
+          }
+
+          // Image uploads up to this size stay in a slow stream buffer: a staging buffer of their own
+          // costs more than the write.
+          constexpr size_t SLOW_STREAM_SMALL_UPLOAD = 16_KiB;
+
+          // Slower than this in MiB/s counts as slow. Host memory takes over 10000, device memory behind a
+          // full PCIe link several thousand.
+          constexpr double SLOW_STREAM_BELOW = 1500.0;
+
+          /// How fast the CPU fills the stream buffer, in MiB/s, or 0 if it is too small to tell. The
+          /// buffer is new: nothing reads it yet.
+          double MeasureStreamWrites(std::span<u8> stream) {
+              constexpr size_t PROBE_SIZE = 2_MiB;
+              static constexpr std::array<u8, 64_KiB> zeros{};
+              if (stream.size() < PROBE_SIZE) {
+                  return 0.0;
+              }
+              double fastest = 0.0;
+              // The first pass also brings the mapping in.
+              for (int pass = 0; pass < 3; ++pass) {
+                  const auto start = std::chrono::steady_clock::now();
+                  for (size_t offset = 0; offset < PROBE_SIZE; offset += zeros.size()) {
+                      std::memcpy(stream.data() + offset, zeros.data(), zeros.size());
+                  }
+                  const std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - start;
+                  const double megabytes = static_cast<double>(PROBE_SIZE >> 20);
+                  fastest = (std::max)(fastest, megabytes / (std::max)(seconds.count(), 1e-7));
+              }
+              return fastest;
+          }
+          } // Anonymous namespace
+
+          StagingBufferPool::StagingBufferPool(
+          '@
+          $text = Swap-Text $text "    stream_buffer = memory_allocator.CreateBuffer(stream_ci, MemoryUsage::Stream);`n" @'
+              const SlowStream slow_stream = ReadSlowStreamSwitch();
+              stream_buffer = memory_allocator.CreateBuffer(
+                  stream_ci, slow_stream == SlowStream::HostStream ? MemoryUsage::Upload : MemoryUsage::Stream);
+
+          '@
+          $text = Swap-Text $text "    ASSERT_MSG(!stream_pointer.empty(), `"Stream buffer must be host visible!`");`n}`n" @'
+              ASSERT_MSG(!stream_pointer.empty(), "Stream buffer must be host visible!");
+              if (slow_stream != SlowStream::Measure) {
+                  slow_stream_writes = slow_stream == SlowStream::ImageUploads;
+                  LOG_INFO(Render_Vulkan, "EDEN_NX2_SLOW_STREAM: {}",
+                           slow_stream == SlowStream::Off          ? "the stream buffer takes every upload"
+                           : slow_stream == SlowStream::ImageUploads ? "image uploads go through host memory"
+                                                                     : "the stream buffer is in host memory");
+              } else if (!device.IsIntegrated()) {
+                  const double speed = MeasureStreamWrites(stream_pointer);
+                  slow_stream_writes = speed != 0.0 && speed < SLOW_STREAM_BELOW;
+                  LOG_INFO(Render_Vulkan, "Stream buffer of {} MiB takes CPU writes at {:.0f} MiB/s{}",
+                           stream_buffer_size >> 20, speed,
+                           slow_stream_writes ? ": image uploads over 16 KiB go through host memory" : "");
+              }
+          }
+
+          '@
+          $text = Swap-Text $text "    return GetStagingBuffer(size, usage, deferred);`n}`n`nvoid StagingBufferPool::FreeDeferred(" @'
+              return GetStagingBuffer(size, usage, deferred);
+          }
+
+          StagingBufferRef StagingBufferPool::RequestImageUpload(size_t size, bool deferred) {
+              if (deferred) {
+                  return Request(size, MemoryUsage::Upload, true);
+              }
+              const auto lock = LockSharedPool();
+              const bool streamed = size <= stream_ring.RegionSize() &&
+                                    !(slow_stream_writes && size > SLOW_STREAM_SMALL_UPLOAD);
+              const StagingBufferRef ref =
+                  streamed ? GetStreamBuffer(size) : GetStagingBuffer(size, MemoryUsage::Upload);
+              // The previous upload is recorded by now, in this tick or before.
+              StampImageUpload();
+              image_upload_open = ref.buffer != *stream_buffer;
+              image_upload_level = ref.log2_level;
+              image_upload_index = ref.index;
+              return ref;
+          }
+
+          void StagingBufferPool::StampImageUpload() noexcept {
+              if (!image_upload_open) {
+                  return;
+              }
+              for (StagingBuffer& entry : upload_cache[image_upload_level].entries) {
+                  if (entry.index == image_upload_index) {
+                      entry.tick = (std::max)(entry.tick, Now());
+                      return;
+                  }
+              }
+          }
+
+          void StagingBufferPool::FreeDeferred(
+          '@
+          $text = Swap-Text $text "    StagingBuffers& cache_level = GetCache(usage)[Common::Log2Ceil(size)];`n" "    StampImageUpload();`n    StagingBuffers& cache_level = GetCache(usage)[Common::Log2Ceil(size)];`n"
+          $text = Swap-Text $text "void StagingBufferPool::ReleaseIdleBuffers() {`n" "void StagingBufferPool::ReleaseIdleBuffers() {`n    StampImageUpload();`n"
+          $text = Swap-Text $text "    current_delete_level = (current_delete_level + 1) % NUM_LEVELS;`n" "    StampImageUpload();`n    // Between frames no upload is half done, unless another thread shares this pool.`n    image_upload_open = image_upload_open && shared_pool;`n    current_delete_level = (current_delete_level + 1) % NUM_LEVELS;`n"
+          Save-Source $path $text
+
+          $path = 'renderer_vulkan/vk_texture_cache.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text "    return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);`n" "    return staging_buffer_pool.RequestImageUpload(size, deferred);`n"
+          Save-Source $path $text
+
+          # The marker report ended with the older two-word report, which now reads the first marker's words.
+          $path = 'renderer_vulkan/vk_scheduler.cpp'
+          $text = Read-Source $path
+          $from = $text.IndexOf("    // Never taken by the worker while it reports a loss: BeginHangMarker and EndHangMarker hold`n")
+          $last = "        LOG_CRITICAL(Render_Vulkan, `"Hang marker {} finished: {}`", id,`n                     describe(static_cast<u32>(id)));`n    }`n"
+          $to = $text.IndexOf($last)
+          if ($from -lt 0 -or $to -lt $from) { throw 'the old marker report was not found' }
+          $text = $text.Remove($from, $to + $last.Length - $from)
+          Save-Source $path $text
+          $path = 'vulkan_common/vulkan_wrapper.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text "    g_marker_items.resize(Count);`n" "    g_marker_items.assign(Count, Item{});`n    g_marker_id.store(0, std::memory_order_relaxed);`n"
+          Save-Source $path $text
+          'upload and marker edits applied'
+
+          $path = "$Root/src/lichii/game/common.h"
+          $text = [IO.File]::ReadAllText($path)
+          $text = Swap-Text $text "        return o.replace(QRegularExpression(QStringLiteral(`"[^a-z\\s]`")), QStringLiteral(`"`"));`n" @"
+                  // Letters and digits of every script: with a-z only, a Korean or numeric search was empty
+                  // and matched every game.
+                  static const QRegularExpression drop(QStringLiteral("[^\\p{L}\\p{N}\\s]"));
+                  return o.replace(drop, QString{});
+
+          "@
+          $text = Swap-Text $text "    const QString file_path = sluggify(item->data(GameListItemPath::FullPathRole).toString());`n" @"
+              // The file's own name, without tags such as [title id][version].
+              static const QRegularExpression tags(QStringLiteral("\\[[^\\]]*\\]"));
+              const QString full_path = item->data(GameListItemPath::FullPathRole).toString();
+              const QString file_part =
+                  full_path.mid(full_path.lastIndexOf(QLatin1Char{'/'}) + 1).remove(tags);
+
+          "@
+          $text = Swap-Text $text "    const QString file_name = sluggify(file_path.mid(file_path.lastIndexOf(QLatin1Char{'/'}) + 1) +`n                                       QLatin1Char{' '} + file_title);`n" "    const QString file_name = sluggify(file_part) + QLatin1Char{' '} + file_title;`n"
+          # A number of a few digits is in nearly every title id.
+          $text = Swap-Text $text "file_program_id.contains(norm_filter)" "norm_filter.size() >= 6 &&`n            file_program_id.contains(norm_filter)"
+          [IO.File]::WriteAllText($path, $text, $enc)
+
+          $path = "$Root/src/lichii/game/game_list.cpp"
+          $text = [IO.File]::ReadAllText($path)
+          $text = Swap-Text $text "    if (show_hidden_games && result_count == 0) {`n        // The last one" "    if (show_hidden_games && result_count == 0 && !library_model->HasFilter()) {`n        // The last one"
+          $text = Swap-Text $text "                HiddenGameKey(item.data(GameListItemPath::FullPathRole).toString()));`n            if (hidden != show_hidden) {" "                HiddenGameKey(item.data(GameListItemPath::FullPathRole).toString()),`n                Qt::CaseInsensitive);`n            if (hidden != show_hidden) {"
+          $text = Swap-Text $text "hidden_games.contains(HiddenGameKey(game_file));`n" "hidden_games.contains(HiddenGameKey(game_file),`n                                                                       Qt::CaseInsensitive);`n"
+          $text = Swap-Text $text "    games.removeAll(key);`n" "    games.removeIf([&key](const QString& game) {`n        return game.compare(key, Qt::CaseInsensitive) == 0;`n    });`n"
+          [IO.File]::WriteAllText($path, $text, $enc)
+          'library edits applied'
+          git diff --stat | Select-Object -Last 1
+
       - name: Exclude build directories from Windows Defender
         shell: pwsh
         run: |
@@ -1402,13 +1647,13 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-v6e-v1-
             base650-v6d-v1-
             base650-v6c-v1-
             base650-v6b-v1-
             base650-v6-v1-
             base650-v5-v1-
             base650-v4-v1-
-            base650-v3-v1-
             base650-
 
       - name: Configure
