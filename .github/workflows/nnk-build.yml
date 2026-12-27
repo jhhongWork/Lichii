@@ -1258,7 +1258,7 @@ jobs:
           diff=$(cygpath -u "$RUNNER_TEMP")/savestate.diff
           curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$diff" \
             "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/savestate-650base.diff"
-          echo "145201b226b278fcfa5250d2e9922edea4076c3dc69040da1c40af2067e524d8  $diff" | sha256sum -c -
+          echo "7ebeb0cc8100287df18c08040667e7f005e5416263acfa14465264b4dfc04e91  $diff" | sha256sum -c -
           git apply --whitespace=nowarn "$diff"
           git diff --stat | tail -n 3
 
