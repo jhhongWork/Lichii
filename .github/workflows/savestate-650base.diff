@@ -13003,6 +13003,22 @@ diff --git a/src/core/loader/nro.cpp b/src/core/loader/nro.cpp
  
      // Setup the process code layout
      if (process
+diff --git a/src/core/loader/nso.cpp b/src/core/loader/nso.cpp
+--- a/src/core/loader/nso.cpp
++++ b/src/core/loader/nso.cpp
+@@ -500,7 +500,11 @@
+     // Apply cheats if they exist and the program has a valid title ID
+     if (pm) {
+         // TODO(Maufeat): Check if there is a better way to check
+-        if (name == "main")
++        // Not for a system applet over a running game: the number stays the game's.
++        const auto* const application = system.ApplicationProcess();
++        const bool applet_over_game = application != nullptr && application != &process &&
++                                      (process.GetProgramId() >> 16) == 0x010000000000ULL;
++        if (name == "main" && !applet_over_game)
+             system.SetApplicationProcessBuildID(nso_header.build_id);
+ 
+         const auto cheats = pm->CreateCheatList(nso_header.build_id);
 diff --git a/src/core/memory.cpp b/src/core/memory.cpp
 --- a/src/core/memory.cpp
 +++ b/src/core/memory.cpp
@@ -13130,7 +13146,7 @@ diff --git a/src/core/savestate/file_state.cpp b/src/core/savestate/file_state.c
 new file mode 100644
 --- /dev/null
 +++ b/src/core/savestate/file_state.cpp
-@@ -0,0 +1,720 @@
+@@ -0,0 +1,730 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -13755,8 +13771,10 @@ new file mode 100644
 +                }
 +            });
 +        };
++        // The guest memory that this load writes: most pages already hold the file's bytes.
++        std::vector<Common::SaveState::MemoryRange> changed;
 +        json loaded = LoadKernelImageAtStop(system, *kernel_file, stop.GuestTimeNs(), &store_lock,
-+                                            false, progress, rebuild, &prepared);
++                                            false, progress, rebuild, &prepared, &changed);
 +        progress_step(100);
 +        step_done("kernel_and_memory");
 +        if (loaded.contains("error")) {
@@ -13766,6 +13784,7 @@ new file mode 100644
 +        // The code as the game runs it from now on: the file's memory through the file's map.
 +        const bool code_changed = CodeHash(game) != code_before;
 +        step_done("code_after");
++        VideoCore::GuestImageStats images;
 +        std::string error;
 +        bool gpu_ok = false;
 +        stop.OnGpuThread([&] {
@@ -13775,7 +13794,8 @@ new file mode 100644
 +            gpu_ok = VideoCore::SaveState::Load(system, *gpu_snapshot, error);
 +            part_done("gpu_state");
 +            // Invalidate cached data for the restored ranges before restoring native order marks.
-+            VideoCore::SaveState::InvalidateRestored(system, GuestMemoryRanges(system));
++            images = VideoCore::SaveState::InvalidateRestored(system, GuestMemoryRanges(system),
++                                                              changed);
 +            part_done("gpu_invalidate");
 +            VideoCore::SaveState::RestoreNativeOrder(system);
 +            part_done("gpu_native_order");
@@ -13822,6 +13842,12 @@ new file mode 100644
 +            // GPU-written list words of the time before the load. The load dropped them.
 +            {"owed_list_words", retired.placeholders.owed_words},
 +            {"list_qmd_grids", retired.placeholders.qmd_grids},
++            // The images that went at once, those that the changed memory or maps took, and those
++            // that stayed.
++            {"images_dropped", retired.images.images},
++            {"images_changed", images.images},
++            {"images_kept", images.kept_images},
++            {"images_kept_mib", images.kept_bytes >> 20},
 +            {"samples_counter", SamplesCounterJson(samples)},
 +            {"parked_methods", splits.parked_methods},
 +            {"split_method_end", splits.split_method_end},
@@ -15177,7 +15203,7 @@ diff --git a/src/core/savestate/kernel_image.cpp b/src/core/savestate/kernel_ima
 new file mode 100644
 --- /dev/null
 +++ b/src/core/savestate/kernel_image.cpp
-@@ -0,0 +1,2205 @@
+@@ -0,0 +1,2215 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -16078,6 +16104,11 @@ new file mode 100644
 +
 +} // Anonymous namespace
 +
++/// The commit and the version line. Builds of one commit with other changes differ in the second.
++static std::string BuildIdentity() {
++    return fmt::format("{} {}", Common::g_scm_rev, Common::g_scm_desc);
++}
++
 +nlohmann::json SaveKernelImageAtStop(System& system, const std::filesystem::path& path,
 +                                     s64 guest_time_ns) {
 +    json steps = json::object();
@@ -16188,7 +16219,7 @@ new file mode 100644
 +    Common::SaveState::StateFile file;
 +    file.identity.program_id =
 +        system.ApplicationProcess() != nullptr ? system.GetApplicationProcessProgramID() : 0;
-+    file.identity.emulator_build = Common::g_scm_rev;
++    file.identity.emulator_build = BuildIdentity();
 +    file.Set("kernel_layout", ImageVersion, {layout_text.begin(), layout_text.end()});
 +    const size_t slab_bytes = slabs.size();
 +    const size_t entry_bytes = writer.bytes.size();
@@ -16220,9 +16251,9 @@ new file mode 100644
 +}
 +
 +std::string KernelImageFile::CheckIdentity(const System& system) const {
-+    if (file.identity.emulator_build != Common::g_scm_rev) {
++    if (const auto build = BuildIdentity(); file.identity.emulator_build != build) {
 +        return fmt::format("the file is of the build {}, this is {}", file.identity.emulator_build,
-+                           Common::g_scm_rev);
++                           build);
 +    }
 +    const u64 program_id = system.GetApplicationProcessProgramID();
 +    if (file.identity.program_id != program_id) {
@@ -16283,7 +16314,8 @@ new file mode 100644
 +                                     Common::SaveState::MemoryStoreLock* memory_image,
 +                                     bool check_only, Common::SaveState::Progress* progress,
 +                                     const ThreadRebuilder& rebuild,
-+                                     PreparedHostState* prepared) {
++                                     PreparedHostState* prepared,
++                                     std::vector<Common::SaveState::MemoryRange>* restored) {
 +    PreparedHostState local;
 +    auto& resources = prepared ? *prepared : local;
 +    // Where the time of the call goes, in ms: each step since the step before it.
@@ -16862,11 +16894,15 @@ new file mode 100644
 +        Common::SaveState::MemoryImageStats stats;
 +        std::string image_error;
 +        if (!memory_image->Restore(reinterpret_cast<u8*>(scan.ranges.guest_base),
-+                                   scan.ranges.guest_size, stats, image_error, nullptr, progress,
++                                   scan.ranges.guest_size, stats, image_error, restored, progress,
 +                                   {slab_region_offset, slab_region_size})) {
 +            return {{"error", fmt::format("the memory image stopped part way: {}. The machine "
 +                                          "cannot be used any more",
 +                                          image_error)}};
++        }
++        if (restored != nullptr) {
++            // The kernel image writes these heaps below.
++            restored->push_back({slab_region_offset, slab_region_size});
 +        }
 +        memory_report = MemoryImageJson(stats, true);
 +        // The record of the memory that the kernel handed out is this boot's own, and the
@@ -17387,7 +17423,7 @@ diff --git a/src/core/savestate/kernel_image.h b/src/core/savestate/kernel_image
 new file mode 100644
 --- /dev/null
 +++ b/src/core/savestate/kernel_image.h
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,158 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -17410,6 +17446,7 @@ new file mode 100644
 +namespace Common::SaveState {
 +class MemoryStoreLock;
 +class Progress;
++struct MemoryRange;
 +}
 +
 +namespace Core {
@@ -17494,12 +17531,16 @@ new file mode 100644
 +/// For a full restore, rebuild installs the stacks and waits after the kernel roots
 +/// are ready. If it throws before publishing them, the live lists and slabs go back.
 +///
++/// `restored`, when given, gets the pieces of guest memory that the load wrote (offsets into the
++/// backing memory): the pages that differed, and the whole slab region.
++///
 +/// The report has "step_ms": where the time of the call went.
 +[[nodiscard]] nlohmann::json LoadKernelImageAtStop(
 +    System& system, const KernelImageFile& file, s64 guest_time_ns,
 +    Common::SaveState::MemoryStoreLock* memory_image = nullptr, bool check_only = false,
 +    Common::SaveState::Progress* progress = nullptr, const ThreadRebuilder& rebuild = {},
-+    PreparedHostState* prepared = nullptr);
++    PreparedHostState* prepared = nullptr,
++    std::vector<Common::SaveState::MemoryRange>* restored = nullptr);
 +/// The same with the file at `path`.
 +[[nodiscard]] nlohmann::json LoadKernelImageAtStop(System& system,
 +                                                   const std::filesystem::path& path,
@@ -22445,7 +22486,7 @@ diff --git a/src/lichii/main_window.cpp b/src/lichii/main_window.cpp
      if (RunningUnderGamescope()) {
          return;
      }
-@@ -7119,6 +7235,218 @@
+@@ -7119,6 +7235,226 @@
      }
  #endif
      render_window->CaptureScreenshot(filename);
@@ -22613,6 +22654,14 @@ diff --git a/src/lichii/main_window.cpp b/src/lichii/main_window.cpp
 +                    failed.arg(tr("the game could not be stopped in time. Try again."));
 +                break;
 +            case Kind::Changed:
++                if (std::string_view{refusal.what()}.find(" of the list") !=
++                    std::string_view::npos) {
++                    result.mark += tr(": load a save in the game first");
++                    result.message = failed.arg(
++                        tr("the game has not opened everything it had open when the state was "
++                           "saved. Continue from a save inside the game, then load the state."));
++                    break;
++                }
 +                result.mark += tr(": incompatible state");
 +                result.message =
 +                    failed.arg(tr("the state does not match the running game (%1). Load it during "
@@ -25453,7 +25502,7 @@ diff --git a/src/video_core/query_cache/samples_query_resolve.h b/src/video_core
 diff --git a/src/video_core/rasterizer_download_area.h b/src/video_core/rasterizer_download_area.h
 --- a/src/video_core/rasterizer_download_area.h
 +++ b/src/video_core/rasterizer_download_area.h
-@@ -23,6 +23,35 @@
+@@ -23,6 +23,38 @@
      bool in_flight{};
  };
  
@@ -25478,11 +25527,14 @@ diff --git a/src/video_core/rasterizer_download_area.h b/src/video_core/rasteriz
 +    u64 results_waiting{};  ///< Sets of reports whose host results are yet to be read
 +};
 +
-+/// What RasterizerInterface::FlushGuestImages and ReloadGuestImages did, for a save state.
++/// What RasterizerInterface::FlushGuestImages, ReloadGuestImages and KeepGuestImages did, for a
++/// save state.
 +struct GuestImageStats {
 +    u64 images{};      ///< Images written to guest memory, or set to take its contents again
 +    u64 bytes{};       ///< Their guest size
-+    u64 kept_images{}; ///< GPU-written images that cannot be downloaded: their contents stay
++    /// GPU-written images that cannot be downloaded: their contents stay. For a load: images that
++    /// stay because they hold only guest memory that the load did not change.
++    u64 kept_images{};
 +    u64 kept_bytes{};
 +};
 +
@@ -25505,7 +25557,7 @@ diff --git a/src/video_core/rasterizer_interface.h b/src/video_core/rasterizer_i
  #include "common/common_types.h"
  #include "common/polyfill_thread.h"
  #include "common/settings.h"
-@@ -394,5 +396,76 @@
+@@ -394,5 +396,91 @@
      virtual bool HasDrawTransformFeedback() {
          return false;
      }
@@ -25564,10 +25616,25 @@ diff --git a/src/video_core/rasterizer_interface.h b/src/video_core/rasterizer_i
 +        return {};
 +    }
 +
-+    /// A save state's load: no image keeps its contents. Every image goes and is made again from
-+    /// guest memory at its next use. Call it on the same thread.
++    /// A save state's load: no image keeps contents that guest memory lacks. Such an image goes
++    /// and is made again from guest memory at its next use. The others are no longer watched
++    /// until KeepGuestImages. Call it on the same thread.
 +    virtual GuestImageStats ReloadGuestImages() {
 +        return {};
++    }
++
++    /// A save state's load, after the restored memory and maps are in place: changed holds the
++    /// device ranges, (address, size), that the load wrote. An image over one goes, the other
++    /// images stay and are watched again. Call it on the same thread.
++    virtual GuestImageStats KeepGuestImages(
++        [[maybe_unused]] std::span<const std::pair<DAddr, u64>> changed) {
++        return {};
++    }
++
++    /// A save state's load: OnCacheInvalidation for every cache but the images, which
++    /// KeepGuestImages handles.
++    virtual void InvalidateForLoad(DAddr addr, u64 size) {
++        OnCacheInvalidation(addr, size);
 +    }
 +
 +    /// A save state's save: the device ranges, (address, size), whose bytes are in the native
@@ -25912,7 +25979,7 @@ diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/r
      buffer_cache_runtime.Nx2Slots().Read(slots, words);
  }
  
-@@ -5670,6 +5674,126 @@
+@@ -5670,6 +5674,147 @@
      InvalidateRegion(addr, size, which);
  }
  
@@ -26020,8 +26087,29 @@ diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/r
 +
 +VideoCore::GuestImageStats RasterizerVulkan::ReloadGuestImages() {
 +    RENDER_LEND_RESULT(ReloadGuestImages())
++    // CPU writes still gathered reach the images first: one over a written page must not stay.
++    gpu.InvalidateGPUCache();
 +    std::scoped_lock lock{texture_cache.mutex};
 +    return texture_cache.ReloadGuestImages();
++}
++
++VideoCore::GuestImageStats RasterizerVulkan::KeepGuestImages(
++    std::span<const std::pair<DAddr, u64>> changed) {
++    RENDER_LEND_RESULT(KeepGuestImages(changed))
++    std::scoped_lock lock{texture_cache.mutex};
++    return texture_cache.KeepGuestImages(changed);
++}
++
++void RasterizerVulkan::InvalidateForLoad(DAddr addr, u64 size) {
++    RENDER_LEND(InvalidateForLoad(addr, size))
++    if (addr == 0 || size == 0) {
++        return;
++    }
++    {
++        std::scoped_lock lock{buffer_cache.mutex};
++        buffer_cache.WriteMemory(addr, size);
++    }
++    pipeline_cache.InvalidateRegion(addr, size);
 +}
 +
 +std::vector<std::pair<DAddr, u64>> RasterizerVulkan::NativeOrderRuns() {
@@ -26039,7 +26127,7 @@ diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/r
  void RasterizerVulkan::WaitForIdle() {
      // EDEN_NX2_RENDER_POST_WFI: with no report since the last lent fence (whose commit synced
      // the queries), no streamer has a sync pending and NotifyWFI leaves the back's buffer cache
-@@ -7089,7 +7213,8 @@
+@@ -7089,7 +7234,8 @@
              return false;
          }
          texture_cache.DownloadImageIntoBuffer(image, buffer->Handle(), offset, copy_span,
@@ -26052,7 +26140,7 @@ diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/r
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.h
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
-@@ -169,6 +169,26 @@
+@@ -169,6 +169,29 @@
      void FlushQueryResults(DAddr addr, u64 size) override;
      void FlushAndInvalidateRegion(
          DAddr addr, u64 size, VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
@@ -26073,13 +26161,16 @@ diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/ren
 +    bool CanAdvanceState(bool) override;
 +    VideoCore::GuestImageStats FlushGuestImages() override;
 +    VideoCore::GuestImageStats ReloadGuestImages() override;
++    VideoCore::GuestImageStats KeepGuestImages(
++        std::span<const std::pair<DAddr, u64>> changed) override;
++    void InvalidateForLoad(DAddr addr, u64 size) override;
 +    std::vector<std::pair<DAddr, u64>> NativeOrderRuns() override;
 +    void RestoreNativeOrderRuns(std::span<const std::pair<DAddr, u64>> runs) override;
 +
      void WaitForIdle() override;
      void FragmentBarrier() override;
      void TiledCacheBarrier() override;
-@@ -212,6 +232,8 @@
+@@ -212,6 +235,8 @@
                                                              u32 pixel_stride);
  
  private:
@@ -26092,7 +26183,7 @@ diff --git a/src/video_core/savestate/gpu_memory.cpp b/src/video_core/savestate/
 new file mode 100644
 --- /dev/null
 +++ b/src/video_core/savestate/gpu_memory.cpp
-@@ -0,0 +1,441 @@
+@@ -0,0 +1,456 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -26496,14 +26587,16 @@ new file mode 100644
 +    return rasterizer != nullptr && rasterizer->HasSaveStates();
 +}
 +
-+void InvalidateRestored(Core::System& system,
-+                        std::span<const Common::SaveState::MemoryRange> restored) {
-+    // The device addresses that show the restored memory, page by page, joined into runs.
++namespace {
++
++/// The device addresses that show these pieces of memory, page by page, joined into runs.
++std::vector<std::pair<DAddr, u64>> DeviceRuns(
++    Core::System& system, std::span<const Common::SaveState::MemoryRange> ranges) {
 +    auto& smmu = system.Host1x().MemoryManager();
 +    const u8* const base = system.DeviceMemory().buffer.BackingBasePointer();
 +    std::vector<DAddr> pages;
 +    Common::ScratchBuffer<u32> scratch;
-+    for (const auto& range : restored) {
++    for (const auto& range : ranges) {
 +        for (u64 offset = 0; offset < range.size; offset += Core::DEVICE_PAGESIZE) {
 +            smmu.ApplyOpOnPointer(base + range.offset + offset, scratch, [&](DAddr address) {
 +                if (address >= Core::DEVICE_PAGESIZE) {
@@ -26522,15 +26615,28 @@ new file mode 100644
 +            runs.emplace_back(page, Core::DEVICE_PAGESIZE);
 +        }
 +    }
-+    RunOnGpuBack([&system, &runs] {
++    return runs;
++}
++
++} // Anonymous namespace
++
++VideoCore::GuestImageStats InvalidateRestored(
++    Core::System& system, std::span<const Common::SaveState::MemoryRange> restored,
++    std::span<const Common::SaveState::MemoryRange> changed) {
++    const auto runs = DeviceRuns(system, restored);
++    const auto changed_runs = DeviceRuns(system, changed);
++    VideoCore::GuestImageStats stats;
++    RunOnGpuBack([&] {
 +        auto* const rasterizer = system.GPU().Renderer().ReadRasterizer();
 +        if (rasterizer == nullptr) {
 +            return;
 +        }
 +        for (const auto& [address, size] : runs) {
-+            rasterizer->OnCacheInvalidation(address, size);
++            rasterizer->InvalidateForLoad(address, size);
 +        }
++        stats = rasterizer->KeepGuestImages(changed_runs);
 +    });
++    return stats;
 +}
 +
 +} // namespace VideoCore::SaveState
@@ -27074,7 +27180,7 @@ diff --git a/src/video_core/savestate/gpu_state.h b/src/video_core/savestate/gpu
 new file mode 100644
 --- /dev/null
 +++ b/src/video_core/savestate/gpu_state.h
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,190 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -27225,10 +27331,13 @@ new file mode 100644
 +/// After Load and InvalidateRestored, install the native order marks of the save.
 +void RestoreNativeOrder(Core::System& system);
 +
-+/// A load wrote these pieces of guest memory (offsets into the backing memory). The caches hear
-+/// of each one as of a CPU write.
-+void InvalidateRestored(Core::System& system,
-+                        std::span<const Common::SaveState::MemoryRange> restored);
++/// A load put these pieces of guest memory in place (offsets into the backing memory), of which
++/// it wrote changed: the other pages already held the bytes of the save. The caches hear of
++/// each piece as of a CPU write. An image goes only when changed or the maps reach it. Returns
++/// what became of the images (RasterizerInterface::KeepGuestImages).
++VideoCore::GuestImageStats InvalidateRestored(
++    Core::System& system, std::span<const Common::SaveState::MemoryRange> restored,
++    std::span<const Common::SaveState::MemoryRange> changed);
 +
 +/// On the GPU thread only: what each suspended channel waits for, read without changing anything
 +/// (no flush, drain, resume or submit).
@@ -27355,13 +27464,16 @@ new file mode 100644
 diff --git a/src/video_core/texture_cache/image_base.h b/src/video_core/texture_cache/image_base.h
 --- a/src/video_core/texture_cache/image_base.h
 +++ b/src/video_core/texture_cache/image_base.h
-@@ -169,6 +169,9 @@
+@@ -169,6 +169,12 @@
      u64 load_tick = 0;
      /// frame_tick + 1 of the first frame a render pass other than a clear wrote it, or 0.
      u64 first_written_frame = 0;
 +    /// An async flush copied it to guest memory and took it out of the GPU-modified images. Flushes
 +    /// copy overlapping images in no fixed order, so a save writes it again (FlushGuestImages).
 +    bool async_flushed = false;
++    /// An upload took the whole image from guest memory. Not set while its contents are undefined
++    /// or came from other images only (LeaveWithoutContents, a join). See HoldsOnlyGuestMemory.
++    bool guest_contents = false;
      bool xenoblade_gob_view = false;
      /// The GPU wrote this image (MarkModification). Unlike GpuModified, a flush back to guest
      /// memory keeps it: those bytes stay in this image's GOB order.
@@ -27536,7 +27648,7 @@ diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/textu
          return false;
      }
      // Re-compressed at another size (IsRescaledBc): its host levels don't match the guest's.
-@@ -3374,16 +3422,331 @@
+@@ -3374,16 +3422,479 @@
          FinishAsyncOverlapDownloads(true);
      }
      boost::container::small_vector<ImageId, 16> images;
@@ -27793,24 +27905,104 @@ diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/textu
 +}
 +
 +template <class P>
++bool TextureCache<P>::HoldsOnlyGuestMemory(const ImageBase& image) noexcept {
++    constexpr ImageFlagBits required = ImageFlagBits::Registered | ImageFlagBits::Tracked;
++    constexpr ImageFlagBits excluded =
++        ImageFlagBits::CpuModified | ImageFlagBits::GpuModified | ImageFlagBits::Remapped |
++        ImageFlagBits::IsDecoding | ImageFlagBits::Unbacked | ImageFlagBits::UnwrittenSparse |
++        ImageFlagBits::SparseLayers | ImageFlagBits::SparseTiles |
++        ImageFlagBits::GuestReplacedContents | ImageFlagBits::Rescaled;
++    if ((image.flags & required) != required || True(image.flags & excluded)) {
++        return false;
++    }
++    // The pages of an image in more than one piece are only known when it has a segment list.
++    if (True(image.flags & ImageFlagBits::NonContiguous) &&
++        False(image.flags & ImageFlagBits::Sparse)) {
++        return false;
++    }
++    // A stand-in address has no pages that a write could reach.
++    if (False(image.flags & ImageFlagBits::Sparse) && image.cpu_addr >= ~(1ULL << 40)) {
++        return false;
++    }
++    return image.guest_contents && !image.gpu_written && !image.async_flushed &&
++           image.modification_tick == 0 && image.first_written_frame == 0 &&
++           image.storage_written_levels == 0 && !image.recycled && !image.has_scaled &&
++           !image.xenoblade_gob_view && !image.info.maxwell_gob_layout &&
++           image.dirty_layers.empty() && image.dirty_ranges.empty();
++}
++
++template <class P>
 +VideoCore::GuestImageStats TextureCache<P>::ReloadGuestImages() {
 +    VideoCommon::GpuSplit::RenderOwned("TextureCache::ReloadGuestImages");
 +    VideoCore::GuestImageStats stats;
 +    VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
-+    // A load keeps no image contents. The save wrote every GPU-modified image to guest memory
-+    // (or refused), so the restored memory holds them all: every image goes, with its decodes
-+    // and unswizzles (DeleteImage drops them), and the game's next use makes it again from that
-+    // memory, through the channel that uses it, as in a later boot. Nothing is refreshed or
-+    // queued here.
++    // A load keeps no contents that guest memory lacks. The save wrote every GPU-modified image
++    // to guest memory (or refused), so the restored memory holds them all: every such image goes,
++    // with its decodes and unswizzles (DeleteImage drops them), and the game's next use makes it
++    // again from that memory, through the channel that uses it, as in a later boot. Nothing is
++    // refreshed or queued here. An image that only holds guest memory stays for now, unwatched:
++    // KeepGuestImages drops it if the load changes its memory or its mapping. After a load that
++    // failed between the two, no image is watched, so the next load keeps none of them.
 +    CancelAsyncOverlapDownloads(0, u64{1} << 48);
 +    FinishAsyncOverlapDownloads(true);
 +    overlap_writeback_ranges.clear();
 +    overlap_writeback_ticks.clear();
-+    std::vector<ImageId> images;
-+    for (const auto [image_id, image] : slot_images) {
-+        if (image_id != NULL_IMAGE_ID) {
-+            images.push_back(image_id);
++    // Why images go, for the log: how many and their guest bytes.
++    enum Reason : size_t { Written, Unread, Kind, Related, Other, NumReasons };
++    std::array<std::pair<u64, u64>, NumReasons> gone{};
++    const auto reason_of = [](const ImageBase& image) {
++        constexpr ImageFlagBits kinds =
++            ImageFlagBits::Unbacked | ImageFlagBits::UnwrittenSparse | ImageFlagBits::SparseLayers |
++            ImageFlagBits::SparseTiles | ImageFlagBits::NonContiguous | ImageFlagBits::Rescaled;
++        if (image.gpu_written || image.modification_tick != 0 ||
++            True(image.flags & ImageFlagBits::GpuModified)) {
++            return Written;
 +        }
++        if (True(image.flags & (ImageFlagBits::CpuModified | ImageFlagBits::Remapped))) {
++            return Unread;
++        }
++        return True(image.flags & kinds) ? Kind : Other;
++    };
++    std::vector<ImageId> images;
++    std::vector<ImageId> kept;
++    for (const auto [image_id, image] : slot_images) {
++        if (image_id == NULL_IMAGE_ID) {
++            continue;
++        }
++        if (!HoldsOnlyGuestMemory(*image) ||
++            std::ranges::any_of(async_decodes, [id = image_id](const auto& decode) {
++                return decode->image_id == id;
++            })) {
++            const auto reason = reason_of(*image);
++            ++gone[reason].first;
++            gone[reason].second += image->guest_size_bytes;
++            images.push_back(image_id);
++            continue;
++        }
++        // A flush of an image over the same memory can have written it under this one, and an
++        // alias's contents can have been copied into it. Both must hold guest memory only.
++        const auto clean = [this](ImageId id) { return HoldsOnlyGuestMemory(slot_images[id]); };
++        if (!std::ranges::all_of(image->aliased_images, clean, &AliasedImage::id) ||
++            !std::ranges::all_of(image->overlapping_images, clean)) {
++            ++gone[Related].first;
++            gone[Related].second += image->guest_size_bytes;
++            images.push_back(image_id);
++            continue;
++        }
++        kept.push_back(image_id);
++        ++stats.kept_images;
++        stats.kept_bytes += image->guest_size_bytes;
++    }
++    LOG_INFO(HW_GPU,
++             "Save state load: {} images ({} MiB) hold only guest memory. Images that go: {} ({} "
++             "MiB) written by the GPU, {} ({} MiB) not up to date, {} ({} MiB) of a kind that "
++             "cannot stay, {} ({} MiB) over such an image, {} ({} MiB) others",
++             stats.kept_images, stats.kept_bytes >> 20, gone[Written].first,
++             gone[Written].second >> 20, gone[Unread].first, gone[Unread].second >> 20,
++             gone[Kind].first, gone[Kind].second >> 20, gone[Related].first,
++             gone[Related].second >> 20, gone[Other].first, gone[Other].second >> 20);
++    for (const ImageId image_id : kept) {
++        UntrackImage(slot_images[image_id], image_id);
 +    }
 +    for (const ImageId image_id : images) {
 +        Image& image = slot_images[image_id];
@@ -27827,6 +28019,74 @@ diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/textu
 +    }
 +    // An image made on these pages uploads guest memory again: the load put its data there.
 +    ClearStale(0, size_t{1} << 48);
++    return stats;
++}
++
++template <class P>
++VideoCore::GuestImageStats TextureCache<P>::KeepGuestImages(
++    std::span<const std::pair<DAddr, u64>> changed) {
++    VideoCommon::GpuSplit::RenderOwned("TextureCache::KeepGuestImages");
++    VideoCore::GuestImageStats stats;
++    VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
++    // An image that uploads by layer takes only its changed layers again. Any other goes: made
++    // again, it also gets a new choice of its host format (ImageInfo::astc_opaque).
++    const auto takes_layers = [](const Image& image) {
++        return UploadsByLayer(image) && !image.info.astc_opaque;
++    };
++    std::vector<ImageId> gone;
++    for (const auto [image_id, image] : slot_images) {
++        // UnmapGPUMemory marks an image whose mapping the load changed. UnmapMemory deletes it.
++        if (image_id != NULL_IMAGE_ID &&
++            True(image->flags & (ImageFlagBits::CpuModified | ImageFlagBits::Remapped))) {
++            gone.push_back(image_id);
++        }
++    }
++    for (const auto& [addr, size] : changed) {
++        ForEachImageInRegion(addr, size, [&](ImageId image_id, Image& image) {
++            if (!takes_layers(image)) {
++                gone.push_back(image_id);
++            }
++        });
++    }
++    std::ranges::sort(gone, {}, &ImageId::index);
++    gone.erase(std::unique(gone.begin(), gone.end()), gone.end());
++    for (const ImageId image_id : gone) {
++        Image& image = slot_images[image_id];
++        ++stats.images;
++        stats.bytes += image.guest_size_bytes;
++        if (True(image.flags & ImageFlagBits::Tracked)) {
++            UntrackImage(image, image_id);
++        }
++        if (True(image.flags & ImageFlagBits::Registered)) {
++            UnregisterImage(image_id);
++        }
++        trace_delete_reason = "state_load_changed";
++        DeleteImage(image_id);
++    }
++    for (const auto [image_id, image] : slot_images) {
++        if (image_id == NULL_IMAGE_ID) {
++            continue;
++        }
++        if (False(image->flags & ImageFlagBits::Tracked)) {
++            TrackImage(*image, image_id);
++        }
++        ++stats.kept_images;
++        stats.kept_bytes += image->guest_size_bytes;
++    }
++    // Watched first: an image that uploads by layer stays watched while layers of it are dirty.
++    for (const auto& [addr, size] : changed) {
++        ForEachImageInRegion(addr, size, [&](ImageId image_id, Image& image) {
++            MarkImageWritten(image_id, image, addr, size);
++        });
++    }
++    // The kept images are found again from the restored descriptors.
++    ++image_structure_serial;
++    ++image_view_removal_serial;
++    NoteSamplingChange();
++    for (const size_t channel : active_channel_ids) {
++        channel_storage[channel].graphics_image_table.Invalidate();
++        channel_storage[channel].compute_image_table.Invalidate();
++    }
 +    return stats;
 +}
 +
@@ -27869,7 +28129,7 @@ diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/textu
      if (images.empty()) {
          return;
      }
-@@ -3424,8 +3787,83 @@
+@@ -3424,8 +3935,83 @@
                      }
                  });
              }
@@ -27954,7 +28214,7 @@ diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/textu
              }
          }
          pending.clear();
-@@ -3433,13 +3871,16 @@
+@@ -3433,13 +4019,16 @@
      };
      for (const ImageId image_id : images) {
          Image& image = slot_images[image_id];
@@ -27975,7 +28235,7 @@ diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/textu
          pending.push_back(Pending{image_id, map, std::move(copies)});
      }
      flush_pending();
-@@ -4149,6 +4590,7 @@
+@@ -4149,6 +4738,7 @@
                          image.modification_tick == download_info.tick &&
                          image.load_tick < download_info.tick &&
                          False(image.flags & ImageFlagBits::CpuModified)) {
@@ -27983,7 +28243,7 @@ diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/textu
                          image.flags &= ~ImageFlagBits::GpuModified;
                      }
                  }
-@@ -4215,6 +4657,7 @@
+@@ -4215,6 +4805,7 @@
                  NoteFlushed(image);
                  if (!download_info.retired_image &&
                      False(image.flags & ImageFlagBits::CpuModified)) {
@@ -27991,7 +28251,7 @@ diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/textu
                      image.flags &= ~ImageFlagBits::GpuModified;
                  }
              }
-@@ -4392,9 +4835,9 @@
+@@ -4392,9 +4983,9 @@
                                                typename TextureCache<P>::BufferType buffer,
                                                size_t buffer_offset,
                                                std::span<const VideoCommon::BufferImageCopy> copies,
@@ -28003,7 +28263,31 @@ diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/textu
          if constexpr (requires { image->CanPackDepthStencil(); }) {
              if (image->CanPackDepthStencil()) {
                  const auto& copy = copies.front();
-@@ -7179,9 +7622,7 @@
+@@ -4466,6 +5057,7 @@
+ template <class P>
+ void TextureCache<P>::LeaveWithoutContents(Image& image, bool recycled, RecycledCase what,
+                                            bool may_allocate) {
++    image.guest_contents = false;
+     if constexpr (requires { runtime.DefineRecycledContents(image, may_allocate); }) {
+         if (recycled) {
+             RecycledFill fill{};
+@@ -4685,6 +5277,7 @@
+             if (is_all_zero) {
+                 runtime.ClearZeroImage(image);
+                 runtime.InsertUploadMemoryBarrier();
++                image.guest_contents = true;
+                 if (!is_unbacked_zero && image.guest_size_bytes >= 64_KiB &&
+                     False(image.flags & ImageFlagBits::GpuModified)) {
+                     if (True(image.flags & ImageFlagBits::Sparse)) {
+@@ -4737,6 +5330,7 @@
+         }
+         runtime.InsertUploadMemoryBarrier();
+     }
++    image.guest_contents = true;
+     ++images_uploaded;
+     uploaded_bytes += image.guest_size_bytes;
+     largest_upload = (std::max<u64>)(largest_upload, image.guest_size_bytes);
+@@ -7179,9 +7773,7 @@
          trace_delete_downloaded = false;
      }
      VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
@@ -28025,7 +28309,7 @@ diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/
  #include "common/container/unordered_map.h"
  #include "common/container/unordered_set.h"
  #include <vector>
-@@ -548,6 +549,23 @@
+@@ -548,6 +549,30 @@
      /// Download contents of host images to guest memory in a region
      void DownloadMemory(DAddr cpu_addr, size_t size);
  
@@ -28040,6 +28324,13 @@ diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/
 +    void BeginStateBoundary();
 +    void EndStateBoundary();
 +    VideoCore::GuestImageStats ReloadGuestImages();
++    /// Save states: after a load wrote guest memory and the maps, watches the images that
++    /// ReloadGuestImages kept again. changed holds the device ranges that the load wrote: an
++    /// image over one goes, or takes its written layers again when it uploads by layer.
++    VideoCore::GuestImageStats KeepGuestImages(std::span<const std::pair<DAddr, u64>> changed);
++    /// Whether the image holds the bytes that guest memory has now and nothing else: a whole
++    /// upload made it, its pages are watched and unwritten since, and nothing else wrote it.
++    [[nodiscard]] static bool HoldsOnlyGuestMemory(const ImageBase& image) noexcept;
 +    /// Save states: the native order marks the cache would have if every image were deleted now
 +    /// (LeavesNativeOrderMark), as runs. A load puts back those of its save (after
 +    /// ReloadGuestImages, which clears them).
@@ -28049,7 +28340,7 @@ diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/
      std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr cpu_addr, u64 size);
  
      /// Remove images in a region
-@@ -609,7 +627,7 @@
+@@ -609,7 +634,7 @@
  
      void DownloadImageIntoBuffer(Image* image, BufferType buffer, size_t buffer_offset,
                                   std::span<const VideoCommon::BufferImageCopy> copies,
@@ -28058,7 +28349,7 @@ diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/
  
      /// Return true when a CPU region is modified from the GPU
      [[nodiscard]] bool IsRegionGpuModified(DAddr addr, size_t size);
-@@ -699,6 +717,17 @@
+@@ -699,6 +724,17 @@
      /// Refresh the contents (pixel data) of an image
      [[nodiscard]] bool IsDownloadable(const ImageBase& image) const noexcept;
  
@@ -28076,7 +28367,7 @@ diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/
      void RefreshContents(Image& image, ImageId image_id);
      void NoteHostOutOfMemory(std::string_view operation, const ImageBase& image);
  
-@@ -1035,6 +1064,7 @@
+@@ -1035,6 +1071,7 @@
          /// The image's address space: gpu_addr is in it, whichever channel is bound on landing.
          size_t address_space{};
          bool gob_view{};
@@ -28084,7 +28375,7 @@ diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/
      };
      std::deque<AsyncOverlapDownload> async_overlap_downloads;
      /// The GPU memory of an address space the cache has seen, or null.
-@@ -1085,8 +1115,12 @@
+@@ -1085,8 +1122,12 @@
      /// The memory manager a downloaded image is written back through (see WriteBackMemory), or
      /// null when no live address space maps it.
      std::shared_ptr<Tegra::MemoryManager> WriteBackMemory(const ImageBase& image);
@@ -28097,7 +28388,7 @@ diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/
      bool WriteBackImage(const ImageBase& image, std::span<const BufferImageCopy> copies,
                          std::span<const u8> data, const KeepRanges& keep = {});
      /// Clears every device range [gpu_addr, gpu_addr + size) maps to in memory.
-@@ -1147,6 +1181,7 @@
+@@ -1147,6 +1188,7 @@
      struct BufferDownload {
          GPUVAddr address;
          size_t size;
@@ -28105,7 +28396,7 @@ diff --git a/src/video_core/texture_cache/texture_cache_base.h b/src/video_core/
          size_t row_bytes{};
          size_t row_pitch{};
          u32 rows{};
-@@ -1164,6 +1199,8 @@
+@@ -1164,6 +1206,8 @@
  
      // TODO: This data structure is not optimal and it should be reworked
  
