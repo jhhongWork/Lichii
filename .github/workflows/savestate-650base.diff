@@ -10460,11 +10460,10 @@ diff --git a/src/core/hle/service/nvdrv/core/nvmap.cpp b/src/core/hle/service/nv
  #include "video_core/host1x/host1x.h"
  
  using Core::Memory::LICHII_PAGESIZE;
-@@ -72,6 +76,110 @@
- }
+@@ -73,6 +77,110 @@
  
  NvMap::NvMap(Container& core_, Tegra::Host1x::Host1x& host1x_) : host1x{host1x_}, core{core_} {}
-+
+ 
 +namespace {
 +struct SavedPin {
 +    static constexpr bool plain_data = true;
@@ -10568,9 +10567,33 @@ diff --git a/src/core/hle/service/nvdrv/core/nvmap.cpp b/src/core/hle/service/nv
 +            };
 +        });
 +}
- 
++
  void NvMap::AddHandle(std::shared_ptr<Handle> handle_description) {
      std::scoped_lock lock(handles_lock);
+ 
+@@ -333,9 +441,21 @@
+     for (auto& [id, handle] : handles_copy) {
+         {
+             std::scoped_lock lk{handle->mutex};
+-            if (handle->session_id.id != session_id.id || handle->dupes <= 0) {
++            if (handle->session_id.id != session_id.id) {
+                 continue;
+             }
++            if (handle->dupes <= 0) {
++                // The guest released it, and a display queue pinned it again.
++                if (handle->d_address) {
++                    std::scoped_lock queue_lock{unmap_queue_lock};
++                    UnmapHandle(*handle);
++                    handle->pins = 0;
++                }
++                continue;
++            }
++            // The session ends, so all of its references do. A map that stays would name a process
++            // that is gone.
++            handle->dupes = 1;
+         }
+         FreeHandle(id, false);
+     }
 diff --git a/src/core/hle/service/nvdrv/core/nvmap.h b/src/core/hle/service/nvdrv/core/nvmap.h
 --- a/src/core/hle/service/nvdrv/core/nvmap.h
 +++ b/src/core/hle/service/nvdrv/core/nvmap.h
@@ -22355,7 +22378,7 @@ diff --git a/src/lichii/main_window.cpp b/src/lichii/main_window.cpp
      if (RunningUnderGamescope()) {
          return;
      }
-@@ -7119,6 +7235,212 @@
+@@ -7119,6 +7235,218 @@
      }
  #endif
      render_window->CaptureScreenshot(filename);
@@ -22367,6 +22390,12 @@ diff --git a/src/lichii/main_window.cpp b/src/lichii/main_window.cpp
 +/// slot. The slots of a game share the store of guest memory next to the slot folders.
 +std::filesystem::path SaveStateSlotRoot() {
 +    return Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "savestate" / "slots";
++}
++
++/// The text of an exception. Not inlined: in a catch block clang makes a strlen call of the loop
++/// in fromUtf8 that has no funclet, and compiles the block to a trap.
++[[clang::noinline]] QString ExceptionText(const char* text) {
++    return QString::fromUtf8(text);
 +}
 +
 +} // namespace
@@ -22509,7 +22538,7 @@ diff --git a/src/lichii/main_window.cpp b/src/lichii/main_window.cpp
 +        } catch (const Core::SaveState::Refusal& refusal) {
 +            LOG_WARNING(Frontend, "Save state {} of slot {}: {}", save ? "save" : "load", slot,
 +                        refusal.what());
-+            const QString reason = QString::fromUtf8(refusal.what());
++            const QString reason = ExceptionText(refusal.what());
 +            switch (refusal.kind) {
 +            case Kind::Busy:
 +                result.mark += tr(": try again");
@@ -22538,7 +22567,7 @@ diff --git a/src/lichii/main_window.cpp b/src/lichii/main_window.cpp
 +        } catch (const std::exception& error) {
 +            LOG_WARNING(Frontend, "Save state {} of slot {}: {}", save ? "save" : "load", slot,
 +                        error.what());
-+            result.message = failed.arg(QString::fromUtf8(error.what()));
++            result.message = failed.arg(ExceptionText(error.what()));
 +        } catch (...) {
 +            result.message = failed.arg(tr("unexpected error"));
 +        }
@@ -25996,7 +26025,7 @@ diff --git a/src/video_core/savestate/gpu_memory.cpp b/src/video_core/savestate/
 new file mode 100644
 --- /dev/null
 +++ b/src/video_core/savestate/gpu_memory.cpp
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,441 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -26008,6 +26037,7 @@ new file mode 100644
 +#include <utility>
 +#include <vector>
 +
++#include "common/logging.h"
 +#include "common/scratch_buffer.h"
 +#include "core/core.h"
 +#include "core/device_memory.h"
@@ -26149,11 +26179,22 @@ new file mode 100644
 +    for (const auto& run : maps) {
 +        if (!run.linear || run.address < end || !ApplicationOwns(system, run.tag) ||
 +            !Fits(run.address, run.size, DeviceLimit, Core::DEVICE_PAGESIZE)) {
++            LOG_WARNING(HW_GPU,
++                        "Save state: device map {:#x} size {:#x} of guest {:#x}, process slot {}, "
++                        "tag {:#x}, previous end {:#x}, owner {}",
++                        run.address, run.size, run.target, run.tag & 0xffffffff, run.tag >> 32, end,
++                        ApplicationOwns(system, run.tag) ? "game"
++                        : system.Host1x().MemoryManager().RegisteredProcessAtStop(
++                              Core::Asid{run.tag & 0xffffffff})
++                            ? "another process"
++                            : "none");
 +            return false;
 +        }
 +        const auto& table = system.ApplicationProcess()->GetPageTable().GetImpl();
 +        if (!Fits(run.target, run.size, u64{1} << table.GetAddressSpaceBits(),
 +                  Core::DEVICE_PAGESIZE)) {
++            LOG_WARNING(HW_GPU, "Save state: device map {:#x} size {:#x} has guest address {:#x}",
++                        run.address, run.size, run.target);
 +            return false;
 +        }
 +        end = run.address + run.size;

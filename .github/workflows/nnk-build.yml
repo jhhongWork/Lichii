@@ -37,7 +37,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v6
+          - variant: v6b
             later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
@@ -1258,7 +1258,7 @@ jobs:
           diff=$(cygpath -u "$RUNNER_TEMP")/savestate.diff
           curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$diff" \
             "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/savestate-650base.diff"
-          echo "070f7932be2be0074f8c849bec204de23b206da9505fd4ab170a3dfa2c95ee76  $diff" | sha256sum -c -
+          echo "145201b226b278fcfa5250d2e9922edea4076c3dc69040da1c40af2067e524d8  $diff" | sha256sum -c -
           git apply --whitespace=nowarn "$diff"
           git diff --stat | tail -n 3
 
@@ -1329,13 +1329,13 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-v6-v1-
             base650-v5-v1-
             base650-v4-v1-
             base650-v3-v1-
             base650-v2-v1-
             base650-v1-v1-
             base650-plus3-v1-
-            base650-plus2-v1-
             base650-
 
       - name: Configure
