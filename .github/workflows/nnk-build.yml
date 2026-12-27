@@ -18,6 +18,7 @@ name: nnk-build
 # v6e: states also keep the nx2:syncpt slot events, so a Mario Kart World state loads after a restart.
 # v6f: v6e, with #4130, #4005 and our own edits: image uploads leave out a stream buffer that the CPU fills
 # slowly (a GPU in a USB4 dock), the library search finds Korean and numbers, two hide-game fixes.
+# v6g: v6f, and states also keep the events and the video channels of the driver service (NieR:Automata).
 # Only this one is built now; the others are in earlier commits.
 on:
   push:
@@ -40,7 +41,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v6f
+          - variant: v6g
             later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
@@ -1337,6 +1338,441 @@ jobs:
           'syncpt event edits applied'
           git diff --stat -- src/core/hle/service/nx2_gsv.h
 
+      # NieR:Automata: a state saved in play was refused after a restart, because the driver service had
+      # made one event more, and a load needed the same movies open on both sides.
+      - name: Keep the driver events and the video channels in save states
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+          $dir = "$env:GITHUB_WORKSPACE/src/core/hle/service/nvdrv"
+
+          $path = "$dir/devices/nvhost_ctrl.h"
+          $text = [IO.File]::ReadAllText($path)
+          $text = Swap-Text $text @'
+              Kernel::KEvent* QueryEvent(u32 event_id) override;
+
+              union SyncpointEventValue {
+          '@ @'
+              Kernel::KEvent* QueryEvent(u32 event_id) override;
+
+              /// A save state: the events, and what each slot waits for. The game asks for a slot's event
+              /// when it first needs the slot, so the saved game and the running one can have different
+              /// slots.
+              void CaptureHostState(Core::SaveState::HostCapture& capture) override;
+
+              union SyncpointEventValue {
+          '@
+          $text = Swap-Text $text @'
+                  // Mask representing registered events
+
+                  // Each kernel event associated to an NV event
+                  Kernel::KEvent* kevent{};
+                  // The status
+          '@ @'
+                  // The status
+          '@
+          $text = Swap-Text $text @'
+              std::array<InternalEvent, MaxNvEvents> events{};
+          '@ @'
+              std::array<InternalEvent, MaxNvEvents> events{};
+              /// The kernel event of each slot, null for a slot that is not registered. They are in an array
+              /// of their own because a save state replaces them in their places.
+              std::array<Kernel::KEvent*, MaxNvEvents> kevents{};
+          '@
+          [IO.File]::WriteAllText($path, $text, $enc)
+
+          $path = "$dir/devices/nvhost_ctrl.cpp"
+          $text = [IO.File]::ReadAllText($path)
+          $text = Swap-Text $text @'
+          #include "core/hle/service/nvdrv/devices/nvhost_ctrl.h"
+          '@ @'
+          #include "core/hle/service/nvdrv/devices/nvhost_ctrl.h"
+          #include "core/savestate/host_capture.h"
+          '@
+          $text = Swap-Text $text @'
+              for (auto& event : events) {
+                  if (event.wait_handle != 0) {
+          '@ @'
+              for (u32 slot = 0; slot < MaxNvEvents; ++slot) {
+                  auto& event = events[slot];
+                  if (event.wait_handle != 0) {
+          '@
+          $text = Swap-Text $text @'
+                  events_interface.FreeEvent(event.kevent);
+              }
+          }
+          '@ @'
+                  events_interface.FreeEvent(kevents[slot]);
+              }
+          }
+
+          void nvhost_ctrl::CaptureHostState(Core::SaveState::HostCapture& capture) {
+              auto lock = NvEventsLock();
+              capture.OwnedEvents(kevents);
+              // No wait is registered at a stop point (SyncpointManager::HasPendingActions), so a handle
+              // that is left names an action that has run, and it means nothing after a load.
+              using Slots = std::array<std::array<u32, 5>, MaxNvEvents>;
+              capture.State(
+                  [this] {
+                      Slots slots{};
+                      for (u32 slot = 0; slot < MaxNvEvents; ++slot) {
+                          const auto& event = events[slot];
+                          slots[slot] = {static_cast<u32>(event.status.load(std::memory_order_acquire)),
+                                         event.fails, event.assigned_syncpt, event.assigned_value,
+                                         event.registered ? 1U : 0U};
+                      }
+                      return slots;
+                  },
+                  [this](const Slots& slots) {
+                      events_mask = 0;
+                      for (u32 slot = 0; slot < MaxNvEvents; ++slot) {
+                          auto& event = events[slot];
+                          const auto& saved = slots[slot];
+                          event.status.store(static_cast<EventState>(saved[0]), std::memory_order_release);
+                          event.fails = saved[1];
+                          event.assigned_syncpt = saved[2];
+                          event.assigned_value = saved[3];
+                          event.registered = saved[4] != 0;
+                          event.wait_handle = {};
+                          if (event.registered) {
+                              events_mask |= 1ULL << slot;
+                          }
+                      }
+                  },
+                  "NV control event slots");
+          }
+          '@
+          $text = Swap-Text $text 'event_.kevent->Signal(system.Kernel());' 'kevents[slot]->Signal(system.Kernel());'
+          $text = Swap-Text $text 'event.kevent->Clear(system.Kernel());' 'kevents[event_id]->Clear(system.Kernel());'
+          $text = Swap-Text $text @'
+                  ASSERT(event.kevent);
+                  return event.kevent;
+          '@ @'
+                  ASSERT(kevents[slot]);
+                  return kevents[slot];
+          '@
+          $text = Swap-Text $text @'
+              ASSERT(!event.kevent);
+          '@ @'
+              ASSERT(!kevents[event_id]);
+          '@
+          $text = Swap-Text $text @'
+              event.kevent =
+                  events_interface.CreateEvent(
+          '@ @'
+              kevents[event_id] =
+                  events_interface.CreateEvent(
+          '@
+          $text = Swap-Text $text @'
+              ASSERT(event.kevent);
+          '@ @'
+              ASSERT(kevents[event_id]);
+          '@
+          $text = Swap-Text $text @'
+              events_interface.FreeEvent(event.kevent);
+              event.kevent = nullptr;
+          '@ @'
+              events_interface.FreeEvent(kevents[event_id]);
+              kevents[event_id] = nullptr;
+          '@
+          if ($text -match 'event_?\.kevent') { throw 'a use of the old event member is left' }
+          [IO.File]::WriteAllText($path, $text, $enc)
+
+          $path = "$dir/devices/nvhost_nvdec_common.h"
+          $text = [IO.File]::ReadAllText($path)
+          $text = Swap-Text $text @'
+              ~nvhost_nvdec_common() override;
+
+          protected:
+          '@ @'
+              ~nvhost_nvdec_common() override;
+
+              /// A save state: the syncpoint, the nvmap descriptor and the session of the channel.
+              std::array<u64, 3> ChannelAtStop(DeviceFD fd) const {
+                  const auto it = sessions.find(fd);
+                  return {channel_syncpoint, static_cast<u32>(static_cast<s32>(nvmap_fd)),
+                          it != sessions.end() ? it->second.id : 0};
+              }
+              /// For a channel that a load makes, before its OnOpen.
+              void SetChannelForLoad(u32 syncpoint, s32 nvmap) {
+                  channel_syncpoint = syncpoint;
+                  nvmap_fd = nvmap;
+              }
+
+          protected:
+          '@
+          [IO.File]::WriteAllText($path, $text, $enc)
+
+          $path = "$dir/core/container.h"
+          $text = [IO.File]::ReadAllText($path)
+          $text = Swap-Text $text @'
+              Session* GetSession(SessionId id);
+          '@ @'
+              Session* GetSession(SessionId id);
+
+              /// Whether id is an open session: for an id that comes from a file.
+              bool HasSession(SessionId id);
+          '@
+          [IO.File]::WriteAllText($path, $text, $enc)
+
+          $path = "$dir/core/container.cpp"
+          $text = [IO.File]::ReadAllText($path)
+          $text = Swap-Text $text @'
+          NvMap& Container::GetNvMapFile() {
+          '@ @'
+          bool Container::HasSession(SessionId session_id) {
+              std::scoped_lock lk(impl->session_guard);
+              return session_id.id < impl->sessions.size() && impl->sessions[session_id.id].is_active;
+          }
+
+          NvMap& Container::GetNvMapFile() {
+          '@
+          [IO.File]::WriteAllText($path, $text, $enc)
+
+          $path = "$dir/core/nvmap.cpp"
+          $text = [IO.File]::ReadAllText($path)
+          $text = Swap-Text $text @'
+                      // A handle of numbers only: no low pin and no display buffer.
+                      const auto plain = [](const std::array<u64, 12>& words) {
+                          return words[4] == 0 && words[11] == 0;
+                      };
+          '@ @'
+                      // A handle with no display buffer. Its low pin, which a video channel makes, is a
+                      // mapping that this load can make or remove.
+                      const auto plain = [](const std::array<u64, 12>& words) { return words[11] == 0; };
+          '@
+          $text = Swap-Text $text @'
+                          handle->align = words[8];
+          '@ @'
+                          handle->pin_virt_address = static_cast<u32>(words[4]);
+                          handle->align = words[8];
+          '@
+          $text = Swap-Text $text @'
+                      std::set<Handle::Id> pending;
+                      for (const auto& [id, pin] : state.first) {
+          '@ @'
+                      // The low pins that one side alone has, or that show another device address.
+                      struct LowPin {
+                          GPUVAddr address;
+                          DAddr target;
+                          u64 size;
+                      };
+                      std::vector<LowPin> low_gone, low_new;
+                      const auto same_low_pin = [&](Handle::Id id) {
+                          const auto own = backing.find(id);
+                          const auto other = saved_backing.find(id);
+                          const auto pin = state.first.find(id);
+                          return own != backing.end() && other != saved_backing.end() &&
+                                 pin != state.first.end() && own->second == other->second &&
+                                 pin->second.address == handles.at(id)->d_address;
+                      };
+                      for (const auto& [id, words] : backing) {
+                          if (words[4] != 0 && !same_low_pin(id)) {
+                              low_gone.push_back({words[4], 0, words[3]});
+                          }
+                      }
+                      for (const auto& [id, words] : saved_backing) {
+                          if (words[4] == 0 || same_low_pin(id)) {
+                              continue;
+                          }
+                          const auto pin = state.first.find(id);
+                          if (pin == state.first.end() || pin->second.address == 0 || words[3] == 0 ||
+                              words[4] > 0xffffffff || words[3] > (u64{1} << 32) - words[4]) {
+                              return {};
+                          }
+                          low_new.push_back({words[4], pin->second.address, words[3]});
+                      }
+                      std::set<Handle::Id> pending;
+                      for (const auto& [id, pin] : state.first) {
+          '@
+          $text = Swap-Text $text @'
+                      return [this, next, pins = std::move(state.first), queue = std::move(queue)]() mutable {
+          '@ @'
+                      return [this, next, pins = std::move(state.first), queue = std::move(queue),
+                              low_gone = std::move(low_gone), low_new = std::move(low_new)]() mutable {
+          '@
+          $text = Swap-Text $text @'
+                              (*it)->unmap_queue_entry = it;
+                          }
+                      };
+                  });
+          }
+          '@ @'
+                              (*it)->unmap_queue_entry = it;
+                          }
+                          // All removals first: a new pin can lie where an old one was.
+                          for (const LowPin& pin : low_gone) {
+                              host1x.gmmu_manager.Unmap(pin.address, pin.size);
+                          }
+                          for (const LowPin& pin : low_new) {
+                              host1x.gmmu_manager.Map(pin.address, pin.target, pin.size);
+                          }
+                      };
+                  });
+              // Which low addresses are taken, as the pins above have them.
+              capture.State([this] { return host1x.Allocator().CopyHostState(); },
+                            [this](const auto& low) { host1x.Allocator().ApplyHostState(low); },
+                            "NV low pin addresses");
+          }
+          '@
+          [IO.File]::WriteAllText($path, $text, $enc)
+
+          $path = "$dir/nvdrv.h"
+          $text = [IO.File]::ReadAllText($path)
+          $text = Swap-Text $text @'
+          #include <functional>
+          #include <list>
+          '@ @'
+          #include <array>
+          #include <functional>
+          #include <list>
+          '@
+          $text = Swap-Text $text @'
+          #include <string>
+          #include <vector>
+          '@ @'
+          #include <string>
+          #include <utility>
+          #include <vector>
+          '@
+          $text = Swap-Text $text @'
+          private:
+              friend class EventInterface;
+          '@ @'
+          private:
+              friend class EventInterface;
+
+              /// The open video channels (descriptor, 1 for VIC and 0 for NVDEC, syncpoint, nvmap
+              /// descriptor, session), and the syncpoints that closed channels left for the next ones.
+              using VideoChannels = std::pair<std::vector<std::array<u64, 5>>, std::vector<u32>>;
+              VideoChannels VideoChannelsNow();
+              bool CanSetVideoChannels(const VideoChannels& saved);
+              void SetVideoChannels(const VideoChannels& saved);
+          '@
+          [IO.File]::WriteAllText($path, $text, $enc)
+
+          $path = "$dir/nvdrv.cpp"
+          $text = [IO.File]::ReadAllText($path)
+          $text = Swap-Text $text @'
+          #include <map>
+          #include <utility>
+          '@ @'
+          #include <algorithm>
+          #include <map>
+          #include <string_view>
+          #include <utility>
+          '@
+          $text = Swap-Text $text @'
+          void Module::CaptureHostState(Core::SaveState::HostCapture& capture) {
+              std::map<DeviceFD, std::vector<u8>> files;
+              for (const auto& [fd, device] : open_files) {
+                  const auto name = device->DeviceName();
+          '@ @'
+          namespace {
+          // By their number in Module::VideoChannels.
+          constexpr std::array<std::string_view, 2> VideoChannelNames{"/dev/nvhost-nvdec",
+                                                                      "/dev/nvhost-vic"};
+          } // namespace
+
+          Module::VideoChannels Module::VideoChannelsNow() {
+              VideoChannels now;
+              for (const auto& [fd, device] : open_files) {
+                  const auto name = std::ranges::find(VideoChannelNames, device->DeviceName());
+                  if (name == VideoChannelNames.end()) {
+                      continue;
+                  }
+                  const auto channel =
+                      std::static_pointer_cast<Devices::nvhost_nvdec_common>(device)->ChannelAtStop(fd);
+                  now.first.push_back({static_cast<u64>(fd),
+                                       static_cast<u64>(name - VideoChannelNames.begin()), channel[0],
+                                       channel[1], channel[2]});
+              }
+              std::ranges::sort(now.first);
+              const auto& left = container.Host1xDeviceFile().syncpts_accumulated;
+              now.second.assign(left.begin(), left.end());
+              return now;
+          }
+
+          bool Module::CanSetVideoChannels(const VideoChannels& saved) {
+              const auto valid_syncpoint = [](u64 id) { return id != 0 && id < MaxSyncPoints; };
+              u64 last_fd = 0;
+              for (const auto& [fd, type, syncpoint, nvmap, session] : saved.first) {
+                  // In order, so each descriptor is there once.
+                  if (fd <= last_fd || fd > 0x7fffffff || type >= VideoChannelNames.size() ||
+                      !valid_syncpoint(syncpoint) || !container.HasSession({static_cast<size_t>(session)})) {
+                      return false;
+                  }
+                  last_fd = fd;
+                  const auto it = open_files.find(static_cast<DeviceFD>(fd));
+                  if (it != open_files.end() &&
+                      std::ranges::find(VideoChannelNames, it->second->DeviceName()) ==
+                          VideoChannelNames.end()) {
+                      return false;
+                  }
+              }
+              return std::ranges::all_of(saved.second, valid_syncpoint);
+          }
+
+          void Module::SetVideoChannels(const VideoChannels& saved) {
+              // A channel that is the same on both sides stays, with its decoder. A new one starts with an
+              // empty decoder: a movie in progress shows again from its next key frame.
+              const VideoChannels now = VideoChannelsNow();
+              const auto in = [](const VideoChannels& list, const std::array<u64, 5>& channel) {
+                  return std::ranges::find(list.first, channel) != list.first.end();
+              };
+              for (const auto& channel : now.first) {
+                  if (!in(saved, channel)) {
+                      const auto fd = static_cast<DeviceFD>(channel[0]);
+                      const auto it = open_files.find(fd);
+                      it->second->OnClose(fd);
+                      open_files.erase(it);
+                  }
+              }
+              for (const auto& channel : saved.first) {
+                  if (!in(now, channel)) {
+                      const auto fd = static_cast<DeviceFD>(channel[0]);
+                      const auto device = std::static_pointer_cast<Devices::nvhost_nvdec_common>(
+                          builders.at(std::string{VideoChannelNames[channel[1]]})(fd)->second);
+                      device->SetChannelForLoad(static_cast<u32>(channel[2]),
+                                                static_cast<s32>(static_cast<u32>(channel[3])));
+                      device->OnOpen({static_cast<size_t>(channel[4])}, fd);
+                  }
+              }
+              container.Host1xDeviceFile().syncpts_accumulated.assign(saved.second.begin(),
+                                                                      saved.second.end());
+          }
+
+          void Module::CaptureHostState(Core::SaveState::HostCapture& capture) {
+              // The game opens a video decoder and closes it for each movie, so these channels come from the
+              // file. This is before the syncpoint counters: closing a channel completes its syncpoint, and
+              // the counters of the file then replace that.
+              capture.PreparedState([this] { return VideoChannelsNow(); },
+                                    [this](VideoChannels&& wanted) -> std::function<void()> {
+                                        if (!CanSetVideoChannels(wanted)) {
+                                            return {};
+                                        }
+                                        return [this, saved = std::move(wanted)] { SetVideoChannels(saved); };
+                                    },
+                                    "NV video channels");
+              std::map<DeviceFD, std::vector<u8>> files;
+              for (const auto& [fd, device] : open_files) {
+                  const auto name = device->DeviceName();
+                  if (std::ranges::find(VideoChannelNames, name) != VideoChannelNames.end()) {
+                      continue;
+                  }
+          '@
+          [IO.File]::WriteAllText($path, $text, $enc)
+          'nvdrv event and video channel edits applied'
+          git diff --stat -- src/core/hle/service/nvdrv
+
       # Later upstream pull requests, pinned like the ones above, and our own edits.
       - name: Apply the reviewed fixes
         shell: bash
@@ -1647,13 +2083,13 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-v6f-v1-
             base650-v6e-v1-
             base650-v6d-v1-
             base650-v6c-v1-
             base650-v6b-v1-
             base650-v6-v1-
             base650-v5-v1-
-            base650-v4-v1-
             base650-
 
       - name: Configure
