@@ -12259,7 +12259,32 @@ diff --git a/src/core/hle/service/server_manager.cpp b/src/core/hle/service/serv
  
  namespace Service {
  
-@@ -90,13 +93,36 @@
+@@ -33,8 +36,9 @@
+ 
+ class Port : public MultiWaitHolder, public Common::IntrusiveListBaseNode<Port> {
+ public:
+-    explicit Port(Kernel::KernelCore& kernel, Kernel::KServerPort* server_port, SessionRequestHandlerFactory&& handler_factory)
++    explicit Port(Kernel::KernelCore& kernel, Kernel::KServerPort* server_port, SessionRequestHandlerFactory&& handler_factory, std::string name = {})
+         : MultiWaitHolder(server_port), m_handler_factory(std::move(handler_factory))
++        , m_name(std::move(name))
+         , m_kernel{kernel}
+     {
+         this->SetUserData(static_cast<uintptr_t>(UserDataTag::Port));
+@@ -48,8 +52,13 @@
+         return m_handler_factory();
+     }
+ 
++    const std::string& GetName() const {
++        return m_name;
++    }
++
+ private:
+     const SessionRequestHandlerFactory m_handler_factory;
++    const std::string m_name; ///< Of the service, empty for a named port
+     Kernel::KernelCore& m_kernel;
+ };
+ 
+@@ -90,13 +99,57 @@
  
      // Register event.
      Kernel::KEvent::Register(system.Kernel(), m_wakeup_event);
@@ -12290,13 +12315,43 @@ diff --git a/src/core/hle/service/server_manager.cpp b/src/core/hle/service/serv
 +    }
 +}
 +
++std::shared_ptr<SessionRequestManager> ServerManager::MakeSessionManager(
++    std::string_view service_name) {
++    std::scoped_lock ll{m_deferred_list_mutex};
++    for (Port& port : m_servers) {
++        if (!service_name.empty() && port.GetName() == service_name) {
++            auto manager = std::make_shared<SessionRequestManager>(m_system.Kernel(), *this);
++            manager->SetSessionHandler(port.CreateHandler());
++            return manager;
++        }
++    }
++    return nullptr;
++}
++
++void ServerManager::AdoptSession(Kernel::KServerSession* server_session,
++                                 std::shared_ptr<SessionRequestManager> manager) {
++    auto* session = new Session(m_system.Kernel(), server_session, std::move(manager));
++    std::scoped_lock ll{m_deferred_list_mutex};
++    m_sessions.push_back(*session);
++    session->LinkToMultiWait(std::addressof(m_deferred_list));
++}
++
  ServerManager::~ServerManager() {
 +    m_system.SaveStates().Gate().RemoveWaker(m_gate_waker);
 +
      // Signal stop.
      m_stop_source.request_stop();
      if (!m_loop_skipped) {
-@@ -236,6 +262,9 @@
+@@ -163,7 +216,7 @@
+                                                        max_sessions, handler_factory));
+ 
+     // We are taking ownership of the server port, so don't open it.
+-    auto* server = new Port(m_system.Kernel(), server_port, std::move(handler_factory));
++    auto* server = new Port(m_system.Kernel(), server_port, std::move(handler_factory), service_name);
+ 
+     // Begin tracking the server port.
+     {
+@@ -236,6 +289,9 @@
  
      // Register the event.
      Kernel::KEvent::Register(m_system.Kernel(), m_deferral_event);
@@ -12306,7 +12361,7 @@ diff --git a/src/core/hle/service/server_manager.cpp b/src/core/hle/service/serv
  
      // Set the output.
      *out_event = m_deferral_event;
-@@ -309,6 +338,11 @@
+@@ -309,6 +365,11 @@
              return nullptr;
          }
  
@@ -12318,7 +12373,7 @@ diff --git a/src/core/hle/service/server_manager.cpp b/src/core/hle/service/serv
          auto* selected = m_multi_wait.WaitAny(m_system.Kernel());
          if (selected == std::addressof(*m_wakeup_holder)) {
              // Clear and restart if we were woken up.
-@@ -344,7 +378,14 @@
+@@ -344,7 +405,14 @@
  }
  
  Result ServerManager::LoopProcessImpl() {
@@ -12336,15 +12391,18 @@ diff --git a/src/core/hle/service/server_manager.cpp b/src/core/hle/service/serv
 diff --git a/src/core/hle/service/server_manager.h b/src/core/hle/service/server_manager.h
 --- a/src/core/hle/service/server_manager.h
 +++ b/src/core/hle/service/server_manager.h
-@@ -7,6 +7,7 @@
+@@ -7,8 +7,10 @@
  
  #include <functional>
  #include <list>
 +#include <memory>
  #include <mutex>
  #include <optional>
++#include <string_view>
  #include <vector>
-@@ -66,6 +67,16 @@
+ 
+ #include "common/polyfill_thread.h"
+@@ -66,6 +68,25 @@
  
      static void RunServer(std::unique_ptr<ServerManager>&& server);
  
@@ -12358,10 +12416,19 @@ diff --git a/src/core/hle/service/server_manager.h b/src/core/hle/service/server
 +    /// Calls func for each session of this server. The service loops must hold at the gate.
 +    void ForEachSession(const std::function<void(const SessionView&)>& func);
 +
++    /// A request manager with its handler, as a new client of the named service gets it. Null when
++    /// this server does not have the service.
++    std::shared_ptr<SessionRequestManager> MakeSessionManager(std::string_view service_name);
++    /// Serves a session that a load of a save state brought. It takes over the server's reference,
++    /// as RegisterSession does. The service loops must hold at the gate: they see the session once
++    /// they go on, so no event is signaled.
++    void AdoptSession(Kernel::KServerSession* session,
++                      std::shared_ptr<SessionRequestManager> manager);
++
  private:
      void LinkToDeferredList(MultiWaitHolder* holder);
      void LinkDeferred();
-@@ -114,6 +125,8 @@
+@@ -114,6 +135,8 @@
      std::vector<std::jthread> m_threads{};
      std::stop_source m_stop_source{};
      bool m_loop_skipped{};
@@ -15203,7 +15270,7 @@ diff --git a/src/core/savestate/kernel_image.cpp b/src/core/savestate/kernel_ima
 new file mode 100644
 --- /dev/null
 +++ b/src/core/savestate/kernel_image.cpp
-@@ -0,0 +1,2215 @@
+@@ -0,0 +1,2234 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -16832,6 +16899,24 @@ new file mode 100644
 +        image_ranges = *ranges;
 +    }
 +
++    // The game may not have opened every service session of the file yet, for example at its
++    // title screen. The kernel objects of those come with the slab heaps.
++    if (!resources.sessions_planned) {
++        const auto& session_heap = *std::ranges::find(heaps, "KSession", &SavedHeap::name);
++        const u64 own_start = scan.heaps[heap_now.at("KSession")].info.start;
++        std::vector<std::string_view> names;
++        for (size_t index = file_kernel_entries; index < entries.size(); ++index) {
++            names.push_back(entries[index].what);
++        }
++        resources.sessions = PlanAddedSessions(system, names, [&](u64 place) {
++            const u64 slot = place / session_heap.object_size;
++            return own_start - scan.ranges.guest_base == session_heap.offset &&
++                   slot < session_heap.slot_count && session_heap.free[slot] == '0' &&
++                   Kernel::KSession::IsWaitObjectOffset(place % session_heap.object_size);
++        });
++        resources.sessions_planned = true;
++    }
++
 +    // Check each entry's type, size, name and packed data before changing guest memory
 +    // or kernel objects. Open service sessions can differ between boots.
 +    {
@@ -16849,7 +16934,7 @@ new file mode 100644
 +        }
 +        if (check.error.empty()) {
 +            HostCapture capture{check};
-+            CaptureServices(system, capture);
++            CaptureServices(system, capture, resources.sessions);
 +        }
 +        if (check.error.empty() && check.next != entries.size()) {
 +            check.error = fmt::format("the file has {} entries, this machine's list has {}",
@@ -17163,6 +17248,7 @@ new file mode 100644
 +    }
 +    // Each service entry goes to the object at the same position in this machine's list.
 +    if (reader.error.empty()) {
++        AdoptSessions(resources.sessions);
 +        HostCapture capture{reader};
 +        CaptureServices(system, capture);
 +    }
@@ -17423,7 +17509,7 @@ diff --git a/src/core/savestate/kernel_image.h b/src/core/savestate/kernel_image
 new file mode 100644
 --- /dev/null
 +++ b/src/core/savestate/kernel_image.h
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,163 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -17442,6 +17528,7 @@ new file mode 100644
 +#include "common/common_types.h"
 +#include "common/savestate/map_diff.h"
 +#include "common/savestate/state_file.h"
++#include "core/savestate/service_capture.h"
 +
 +namespace Common::SaveState {
 +class MemoryStoreLock;
@@ -17489,6 +17576,10 @@ new file mode 100644
 +/// Resources of one load. Pass the same object to the check and the load of the same file.
 +struct PreparedHostState {
 +    std::map<size_t, std::function<void()>> steps;
++    /// The sessions that only the file has, planned by the check and given to their servers by the
++    /// load. The steps point at their managers.
++    std::vector<AddedSession> sessions;
++    bool sessions_planned{};
 +};
 +
 +/// Puts the kernel of a file of SaveKernelImageAtStop into this machine: the slab heaps and
@@ -18302,7 +18393,7 @@ diff --git a/src/core/savestate/service_capture.cpp b/src/core/savestate/service
 new file mode 100644
 --- /dev/null
 +++ b/src/core/savestate/service_capture.cpp
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,605 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -18312,11 +18403,13 @@ new file mode 100644
 +
 +#include <algorithm>
 +#include <array>
++#include <charconv>
 +#include <map>
 +#include <memory>
 +#include <optional>
 +#include <set>
 +#include <stdexcept>
++#include <string>
 +#include <string_view>
 +#include <utility>
 +#include <vector>
@@ -18363,6 +18456,57 @@ new file mode 100644
 +bool HandlerNamed(const Service::SessionRequestHandler& handler, std::string_view name) {
 +    const char* const own = handler.GetHandlerName();
 +    return own != nullptr && std::string_view{own} == name;
++}
++
++/// The start of the KSession slab heap. A session's place is its offset from there.
++u64 SessionSlab(System& system) {
++    u64 start = 0;
++    system.Kernel().ForEachSlabHeap([&](const Kernel::KernelCore::SlabHeapInfo& info) {
++        if (std::string_view{info.name} == "KSession") {
++            start = info.start;
++        }
++    });
++    return start;
++}
++
++/// The name that CaptureSessionModes gives the entry of a session.
++struct SessionIdentity {
++    u64 place;
++    u64 first; ///< The place of the first session with the same request manager
++    std::string_view name;
++};
++
++std::optional<SessionIdentity> ParseSessionIdentity(std::string_view text) {
++    const auto skip = [&text](std::string_view part) {
++        if (!text.starts_with(part)) {
++            return false;
++        }
++        text.remove_prefix(part.size());
++        return true;
++    };
++    const auto number = [&text](u64& value) {
++        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
++        if (error != std::errc{}) {
++            return false;
++        }
++        text.remove_prefix(static_cast<size_t>(end - text.data()));
++        return true;
++    };
++    SessionIdentity session{};
++    if (!skip("session ") || !number(session.place) || !skip(" of ") || !number(session.first) ||
++        !skip(" (") || !text.ends_with(')')) {
++        return std::nullopt;
++    }
++    text.remove_suffix(1);
++    session.name = text;
++    return session;
++}
++
++/// The services whose object keeps nothing that a game's later requests need: the play reports,
++/// which only write a log, and mm:u, whose clock requests do nothing here.
++bool KeepsNothingForClient(std::string_view name) {
++    constexpr std::array names{"prepo:a", "prepo:a2", "prepo:m", "prepo:s", "prepo:u", "mm:u"};
++    return std::ranges::find(names, name) != names.end();
 +}
 +
 +/// The managers of hwopus sessions, each once, with the place of its first session.
@@ -18634,7 +18778,87 @@ new file mode 100644
 +    context.GetManager()->SessionHandler().CaptureDeferred(capture, context);
 +}
 +
-+void CaptureServices(System& system, HostCapture& capture) {
++std::vector<AddedSession> PlanAddedSessions(System& system,
++                                            const std::vector<std::string_view>& entries,
++                                            const std::function<bool(u64)>& holds_session) {
++    const u64 slab = SessionSlab(system);
++    std::map<u64, std::shared_ptr<Service::SessionRequestManager>> sessions;
++    system.Kernel().ForEachServerManager([&](Service::ServerManager& server) {
++        server.ForEachSession([&](const Service::ServerManager::SessionView& view) {
++            if (view.manager != nullptr) {
++                sessions.emplace(reinterpret_cast<u64>(view.server_session) - slab, view.manager);
++            }
++        });
++    });
++    std::set<u64> only_own;
++    for (const auto& [place, manager] : sessions) {
++        only_own.insert(place);
++    }
++    std::vector<AddedSession> added;
++    std::string made, missing, own;
++    const auto label = [](std::string& list, u64 place, std::string_view name) {
++        list += fmt::format("{}{} ({})", list.empty() ? "" : ", ", place, name);
++    };
++    // The entries are in the order of the places, so a clone comes after its first session.
++    for (const std::string_view entry : entries) {
++        const auto session = ParseSessionIdentity(entry);
++        if (!session) {
++            continue;
++        }
++        if (sessions.contains(session->place)) {
++            only_own.erase(session->place);
++            continue;
++        }
++        std::shared_ptr<Service::SessionRequestManager> manager;
++        if (!holds_session(session->place)) {
++            // A damaged file: no kernel object comes for it.
++        } else if (session->first != session->place) {
++            const auto first = sessions.find(session->first);
++            if (first != sessions.end() && first->second->HasSessionHandler() &&
++                HandlerNamed(first->second->SessionHandler(), session->name)) {
++                manager = first->second;
++            }
++        } else if (KeepsNothingForClient(session->name)) {
++            system.Kernel().ForEachServerManager([&](Service::ServerManager& server) {
++                if (manager == nullptr) {
++                    manager = server.MakeSessionManager(session->name);
++                }
++            });
++        }
++        if (manager == nullptr) {
++            label(missing, session->place, session->name);
++            continue;
++        }
++        label(made, session->place, session->name);
++        added.push_back({slab + session->place, manager});
++        sessions.emplace(session->place, std::move(manager));
++    }
++    for (const u64 place : only_own) {
++        const auto& manager = sessions.at(place);
++        const char* const name =
++            manager->HasSessionHandler() ? manager->SessionHandler().GetHandlerName() : nullptr;
++        label(own, place, name != nullptr ? name : "");
++    }
++    if (!made.empty() || !missing.empty() || !own.empty()) {
++        LOG_INFO(Core,
++                 "Save state load: service sessions only in the file: made here [{}], cannot be "
++                 "made [{}]. Only in this machine [{}]",
++                 made, missing, own);
++    }
++    return added;
++}
++
++void AdoptSessions(std::vector<AddedSession>& added) {
++    for (AddedSession& session : added) {
++        auto& server = session.manager->GetServerManager();
++        server.AdoptSession(reinterpret_cast<Kernel::KServerSession*>(session.address),
++                            std::move(session.manager));
++    }
++    added.clear();
++}
++
++void CaptureServices(System& system, HostCapture& capture,
++                     const std::vector<AddedSession>& added) {
 +    // The service objects of every session, each one once. The order is the same in two boots
 +    // that have their sessions at the same places: by the place of the session's kernel object
 +    // (the slab heaps have one layout in every boot), then the session's own object, then the
@@ -18651,6 +18875,9 @@ new file mode 100644
 +            }
 +        });
 +    });
++    for (const AddedSession& session : added) {
++        sessions.emplace_back(session.address, session.manager);
++    }
 +    if (!system.IsPoweredOn() && sessions.empty()) {
 +        return;
 +    }
@@ -18694,12 +18921,7 @@ new file mode 100644
 +    // (RebuildOpusDecoders). A session's place is its offset in the KSession slab heap, which has
 +    // one layout in every boot. In the boot of the save the domains come back whole, so nothing
 +    // is to do there.
-+    u64 session_slab = 0;
-+    system.Kernel().ForEachSlabHeap([&](const Kernel::KernelCore::SlabHeapInfo& info) {
-+        if (std::string_view{info.name} == "KSession") {
-+            session_slab = info.start;
-+        }
-+    });
++    const u64 session_slab = SessionSlab(system);
 +    SessionsByPlace by_place;
 +    for (const auto& [place, manager] : sessions) {
 +        by_place.emplace_back(place >= session_slab ? place - session_slab : place, manager.get());
@@ -18781,7 +19003,7 @@ diff --git a/src/core/savestate/service_capture.h b/src/core/savestate/service_c
 new file mode 100644
 --- /dev/null
 +++ b/src/core/savestate/service_capture.h
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,110 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -18790,6 +19012,7 @@ new file mode 100644
 +#include <functional>
 +#include <map>
 +#include <memory>
++#include <string_view>
 +#include <utility>
 +#include <vector>
 +
@@ -18810,10 +19033,30 @@ new file mode 100644
 +
 +class HostCapture;
 +
++/// A session that comes with a file and that no server of this machine has yet.
++struct AddedSession {
++    u64 address; ///< Of its KServerSession, which comes with the slab heaps of the file
++    std::shared_ptr<Service::SessionRequestManager> manager;
++};
++
 +/// Gives the host-side state of the services that a save state holds: the nvdrv syncpoint
 +/// counters, and what the service object of each session gives
-+/// (SessionRequestHandler::CaptureHostState).
-+void CaptureServices(System& system, HostCapture& capture);
++/// (SessionRequestHandler::CaptureHostState). `added`: sessions that no server has yet, taken as
++/// if it had them.
++void CaptureServices(System& system, HostCapture& capture,
++                     const std::vector<AddedSession>& added = {});
++
++/// The host side of sessions that only the file has: the game opened them between this point of
++/// the boot and the save. `entries` are the names of the file's service entries. A clone gets the
++/// request manager of its first session. A service that keeps nothing for a client gets a new
++/// one. Any other session is only logged, and the walk over the entries then stops at it.
++/// `holds_session` tells whether the file has a live session at a place. Changes nothing.
++std::vector<AddedSession> PlanAddedSessions(System& system,
++                                            const std::vector<std::string_view>& entries,
++                                            const std::function<bool(u64)>& holds_session);
++/// Gives the sessions to their servers, after the kernel objects came. The service loops must hold
++/// at the gate.
++void AdoptSessions(std::vector<AddedSession>& added);
 +
 +/// Each session's manager by its place, in the order of CaptureServices.
 +using SessionsByPlace = std::vector<std::pair<u64, Service::SessionRequestManager*>>;
