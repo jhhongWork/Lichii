@@ -1335,8 +1335,6 @@ jobs:
             base650-v4-v1-
             base650-v3-v1-
             base650-v2-v1-
-            base650-v1-v1-
-            base650-plus3-v1-
             base650-
 
       - name: Configure
