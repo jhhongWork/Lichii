@@ -20,6 +20,8 @@ name: nnk-build
 # slowly (a GPU in a USB4 dock), the library search finds Korean and numbers, two hide-game fixes.
 # v6g: v6f, and states also keep the events and the video channels of the driver service (NieR:Automata).
 # v6h: v6g, with the fixes of the code review of 2026-12-28 (graphics and system, see the two last edit steps).
+# v6i: v6h, with its two faster read paths off unless a switch turns them on (NieR:Automata's intro).
+# It also has the fixes of the second and third review rounds and three shader fixes (the three last edit steps).
 # Only this one is built now; the others are in earlier commits.
 on:
   push:
@@ -42,7 +44,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v6h
+          - variant: v6i
             later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
@@ -2463,6 +2465,7 @@ jobs:
           #include <thread>
           '@ @'
           #include <chrono>
+          #include <cstdlib>
           #include <limits>
           #include <thread>
           '@
@@ -2471,8 +2474,16 @@ jobs:
                                    throttle.Delay(std::min(length, static_cast<s64>(out_bytes.size())));
           '@ @'
                   const auto delay = throttle.Delay(std::min(length, static_cast<s64>(out_bytes.size())));
-                  if (throttle.max_charged_bytes == std::numeric_limits<s64>::max()) {
-                      // Charged in full (Hyrule Warriors): never faster than the rate.
+                  // Off unless asked for: NieR:Automata aborted at its second intro movie in 2 of 4 starts
+                  // of the build that made up late sleeps.
+                  static const bool catch_up = [] {
+                      const char* const value = std::getenv("EDEN_NX2_READ_CATCHUP");
+                      const bool on = value != nullptr && *value == '1';
+                      LOG_INFO(Service_FS, "Read throttle makes up late sleeps: {}", on);
+                      return on;
+                  }();
+                  if (!catch_up || throttle.max_charged_bytes == std::numeric_limits<s64>::max()) {
+                      // Never faster than the rate. Hyrule Warriors, charged in full, always needs this.
                       next_read_tick = std::chrono::steady_clock::now() + delay;
                   } else {
                       // From the planned time: a sleep ends up to 1.5 ms late, and with small reads that was
@@ -2493,6 +2504,7 @@ jobs:
           #include <algorithm>
           #include <atomic>
           #include <chrono>
+          #include <cstdlib>
           #include <limits>
           #include <vector>
           '@
@@ -2529,9 +2541,14 @@ jobs:
                                                     FILE_FLAG_RANDOM_ACCESS,
                                                 nullptr);
           '@ @'
-                  // Without FILE_FLAG_RANDOM_ACCESS, which turns the read-ahead of Windows off.
+                  // FILE_FLAG_RANDOM_ACCESS turns the read-ahead of Windows off. EDEN_NX2_READ_AHEAD=1
+                  // leaves the flag out.
+                  const char* const read_ahead = std::getenv("EDEN_NX2_READ_AHEAD");
+                  const DWORD access_hint =
+                      read_ahead != nullptr && *read_ahead == '1' ? 0 : FILE_FLAG_RANDOM_ACCESS;
                   const HANDLE ov = CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
-                                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+                                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | access_hint,
+                                                nullptr);
           '@
           $text = Swap-Text $text @'
                                       if (GetLastError() == ERROR_HANDLE_EOF) {
@@ -3110,6 +3127,1170 @@ jobs:
           'review system edits applied'
           git diff --stat | Select-Object -Last 1
 
+      - name: Apply the fixes of the second review round
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+          # P3-1: a movie that is stopped while its last frame is being written does not leave the decoder full.
+          $path = 'core/hle/service/nx2_gsv.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                          if (frame.end) {
+                              m_stream_ended = true;
+          '@ @'
+                          // Not for a frame from before a flush: the flush has opened the stream again.
+                          if (frame.end && !m_flush) {
+                              m_stream_ended = true;
+          '@
+          Save-Source $path $text
+
+          # P2-1 and P2-2: a save state keeps which display buffers the game holds. A load left the slots as the
+          # running game had them, so the restored game lost a frame and one buffer stayed taken until a restart.
+          $path = 'core/hle/service/nvnflinger/binder.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <span>
+
+          '@ @'
+          #include <span>
+          #include <vector>
+
+          '@
+          $text = Swap-Text $text @'
+              virtual Kernel::KReadableEvent* GetNativeHandle(u32 type_id) = 0;
+          };
+          '@ @'
+              virtual Kernel::KReadableEvent* GetNativeHandle(u32 type_id) = 0;
+
+              /// A save state: for each buffer slot 1 if the game holds it. Empty if there are no slots.
+              virtual std::vector<u8> CopyHeldSlots() {
+                  return {};
+              }
+              virtual void RestoreHeldSlots(const std::vector<u8>&) {}
+          };
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/nvnflinger/buffer_queue_producer.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <memory>
+          #include <mutex>
+
+          '@ @'
+          #include <memory>
+          #include <mutex>
+          #include <vector>
+
+          '@
+          $text = Swap-Text $text @'
+              Kernel::KReadableEvent* GetNativeHandle(u32 type_id) override;
+
+          '@ @'
+              Kernel::KReadableEvent* GetNativeHandle(u32 type_id) override;
+
+              std::vector<u8> CopyHeldSlots() override;
+              void RestoreHeldSlots(const std::vector<u8>& held) override;
+
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/nvnflinger/buffer_queue_producer.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          Status BufferQueueProducer::RequestBuffer(s32 slot, std::shared_ptr<GraphicBuffer>* buf) {
+          '@ @'
+          std::vector<u8> BufferQueueProducer::CopyHeldSlots() {
+              std::scoped_lock lock{core->mutex};
+              std::vector<u8> held(slots.size());
+              for (size_t s = 0; s < held.size(); ++s) {
+                  held[s] = slots[s].buffer_state == BufferState::Dequeued ? 1 : 0;
+              }
+              return held;
+          }
+
+          void BufferQueueProducer::RestoreHeldSlots(const std::vector<u8>& held) {
+              std::scoped_lock lock{core->mutex};
+              if (held.size() != slots.size()) {
+                  return;
+              }
+              // The GPU has finished the queued frames. The load sets the syncpoints back, so their fences
+              // would be reached again only after as much play as there was since the save.
+              for (auto& item : core->queue) {
+                  item.fence = Fence::NoFence();
+              }
+              for (size_t s = 0; s < held.size(); ++s) {
+                  auto& slot = slots[s];
+                  slot.fence = Fence::NoFence();
+                  if (held[s] != 0 && slot.graphic_buffer != nullptr) {
+                      // The restored game draws into it and queues it. The composer lets go of it by itself.
+                      std::erase_if(core->queue, [s](const BufferItem& item) {
+                          return item.slot == static_cast<s32>(s);
+                      });
+                      slot.buffer_state = BufferState::Dequeued;
+                      slot.request_buffer_called = true;
+                      // The composer can still hold it. If the game queues it before the composer lets go,
+                      // the late release makes the consumer forget the buffer: the next item carries it again.
+                      slot.acquire_called = false;
+                  } else if (held[s] == 0 && slot.buffer_state == BufferState::Dequeued) {
+                      // Only the game before the load knew that it held this one.
+                      slot.buffer_state = BufferState::Free;
+                      slot.frame_number = 0;
+                  }
+              }
+              core->SignalDequeueCondition();
+          }
+
+          Status BufferQueueProducer::RequestBuffer(s32 slot, std::shared_ptr<GraphicBuffer>* buf) {
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/nvnflinger/hos_binder_driver_server.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <memory>
+          #include <mutex>
+          #include "common/container/unordered_map.h"
+          '@ @'
+          #include <map>
+          #include <memory>
+          #include <mutex>
+          #include <vector>
+          #include "common/container/unordered_map.h"
+          '@
+          $text = Swap-Text $text @'
+              void AdjustRefcount(s32 binder_id, s32 delta, bool is_weak);
+          '@ @'
+              void AdjustRefcount(s32 binder_id, s32 delta, bool is_weak);
+
+              /// A save state: the slots that the game holds, for each binder that has any.
+              std::map<s32, std::vector<u8>> CopyHeldSlots() const;
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/nvnflinger/hos_binder_driver_server.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          std::shared_ptr<android::IBinder> HosBinderDriverServer::TryGetBinder(s32 id) const {
+          '@ @'
+          std::map<s32, std::vector<u8>> HosBinderDriverServer::CopyHeldSlots() const {
+              std::map<s32, std::shared_ptr<android::IBinder>> all;
+              {
+                  std::scoped_lock lk{lock};
+                  all.insert(binders.begin(), binders.end());
+              }
+              std::map<s32, std::vector<u8>> held;
+              for (const auto& [id, binder] : all) {
+                  if (auto slots = binder->CopyHeldSlots(); !slots.empty()) {
+                      held.emplace(id, std::move(slots));
+                  }
+              }
+              return held;
+          }
+
+          std::shared_ptr<android::IBinder> HosBinderDriverServer::TryGetBinder(s32 id) const {
+          '@
+          $text = Swap-Text $text @'
+          #include <mutex>
+
+          #include "common/common_types.h"
+          '@ @'
+          #include <mutex>
+          #include <utility>
+
+          #include "common/common_types.h"
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/nvnflinger/hos_binder_driver.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              std::shared_ptr<HosBinderDriverServer> GetServer() {
+                  return m_server;
+              }
+          '@ @'
+              std::shared_ptr<HosBinderDriverServer> GetServer() {
+                  return m_server;
+              }
+
+              void CaptureHostState(Core::SaveState::HostCapture& capture) override;
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/nvnflinger/hos_binder_driver.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "core/hle/service/nvnflinger/hos_binder_driver_server.h"
+          '@ @'
+          #include "core/hle/service/nvnflinger/hos_binder_driver_server.h"
+          #include "core/savestate/host_capture.h"
+          '@
+          $text = Swap-Text $text @'
+          IHOSBinderDriver::~IHOSBinderDriver() = default;
+          '@ @'
+          IHOSBinderDriver::~IHOSBinderDriver() = default;
+
+          void IHOSBinderDriver::CaptureHostState(Core::SaveState::HostCapture& capture) {
+              capture.State([this] { return m_server->CopyHeldSlots(); },
+                            [this](const std::map<s32, std::vector<u8>>& all) {
+                                for (const auto& [id, held] : all) {
+                                    if (const auto binder = m_server->TryGetBinder(id)) {
+                                        binder->RestoreHeldSlots(held);
+                                    }
+                                }
+                            },
+                            "display buffer slots");
+          }
+          '@
+          Save-Source $path $text
+
+          # U1-2: a settings file that is locked for a moment is not replaced by defaults.
+          $path = 'frontend_common/config.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              std::string config_loc;
+              const bool global;
+          '@ @'
+              std::string config_loc;
+              /// The file is there but could not be read. It is then not written either.
+              bool load_failed{};
+              const bool global;
+          '@
+          Save-Source $path $text
+
+          $path = 'frontend_common/config.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <cerrno>
+          #include <cstdio>
+          #include <filesystem>
+          '@ @'
+          #include <cerrno>
+          #include <chrono>
+          #include <cstdio>
+          #include <filesystem>
+          #include <thread>
+          '@
+          $text = Swap-Text $text @'
+              LOG_INFO(Config, "Writing {} configuration to: {}", config_type, config_loc);
+          '@ @'
+              if (load_failed) {
+                  LOG_ERROR(Config, "Not saved, it could not be read before: {}", config_loc);
+                  return false;
+              }
+              LOG_INFO(Config, "Writing {} configuration to: {}", config_type, config_loc);
+          '@
+          $text = Swap-Text $text @'
+              std::filesystem::rename(temporary, target, error);
+              if (error) {
+          '@ @'
+              std::filesystem::rename(temporary, target, error);
+          #ifdef _WIN32
+              // Another window or a scanner can have the old file open for a moment.
+              for (int attempt = 0; error && attempt < 10; ++attempt) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                  std::filesystem::rename(temporary, target, error);
+              }
+          #endif
+              if (error) {
+          '@
+          $text = Swap-Text $text @'
+              _wfopen_s(&fp, Common::UTF8ToUTF16W(config_loc).data(), L"rb, ccs=UTF-8");
+              if (fp == nullptr) {
+                  fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb, ccs=UTF-8");
+              }
+          '@ @'
+              load_failed = false;
+              // Only a file that is not there is made new. Another window or a scanner can hold an existing
+              // one for a moment: making it new then would replace all settings by defaults.
+              bool missing = false;
+              for (int attempt = 0; attempt < 50; ++attempt) {
+                  const int open_error =
+                      _wfopen_s(&fp, Common::UTF8ToUTF16W(config_loc).data(), L"rb, ccs=UTF-8");
+                  missing = fp == nullptr && open_error == ENOENT;
+                  if (fp != nullptr || missing) {
+                      break;
+                  }
+                  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+              }
+              if (missing) {
+                  fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb, ccs=UTF-8");
+              } else if (fp == nullptr) {
+                  load_failed = true;
+              }
+          '@
+          $text = Swap-Text $text @'
+              if (rc < 0) {
+                  LOG_ERROR(Frontend, "Config file could not be loaded!");
+                  return;
+          '@ @'
+              if (rc < 0) {
+                  load_failed = true;
+                  LOG_ERROR(Frontend, "Config file could not be loaded!");
+                  return;
+          '@
+          Save-Source $path $text
+
+          # P6-3: the same for the file of the users. A new user in its place has none of the saves.
+          $path = 'core/hle/service/acc/profile_manager.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              bool user_save_file_read{};
+          '@ @'
+              bool user_save_file_read{};
+              /// profiles.dat is there but could not be opened. It is then not written either.
+              bool keep_user_save_file{};
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/acc/profile_manager.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <cctype>
+          #include <cstring>
+          #include <filesystem>
+          #include <system_error>
+          '@ @'
+          #include <cctype>
+          #include <chrono>
+          #include <cstring>
+          #include <filesystem>
+          #include <system_error>
+          #include <thread>
+          '@
+          $text = Swap-Text $text @'
+              const FS::IOFile save(save_path, FS::FileAccessMode::Read, FS::FileType::BinaryFile);
+
+              if (!save.IsOpen()) {
+          '@ @'
+              FS::IOFile save(save_path, FS::FileAccessMode::Read, FS::FileType::BinaryFile);
+              for (int attempt = 0; attempt < 20 && !save.IsOpen() && FS::Exists(save_path); ++attempt) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                  save.Open(save_path, FS::FileAccessMode::Read, FS::FileType::BinaryFile);
+              }
+              keep_user_save_file = !save.IsOpen() && FS::Exists(save_path);
+              if (keep_user_save_file) {
+                  LOG_ERROR(Service_ACC, "profiles.dat is held by another program. This session has a "
+                                         "temporary user, and the file stays as it is.");
+              }
+
+              if (!save.IsOpen()) {
+          '@
+          $text = Swap-Text $text @'
+              if (IsScratch() || !is_save_needed) {
+                  return;
+              }
+          '@ @'
+              if (IsScratch() || keep_user_save_file || !is_save_needed) {
+                  return;
+              }
+          '@
+          Save-Source $path $text
+
+          # P6-1: a stop asks the game to end while it still has its vsync. With the core's flag set at once the
+          # vsync thread ended, the game waited for a picture, and each close took the whole time limit.
+          $path = 'lichii/main_window.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              bool emulation_running = false;
+          '@ @'
+              bool emulation_running = false;
+              /// The player asked the running game to end. The core sets its own flag at the teardown.
+              bool stop_requested = false;
+          '@
+          Save-Source $path $text
+
+          $path = 'lichii/main_window.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  if (QtCommon::emu_thread->IsRunning() && !QtCommon::system->IsShuttingDown() &&
+                      (state & (Qt::ApplicationHidden | Qt::ApplicationInactive))) {
+          '@ @'
+                  if (QtCommon::emu_thread->IsRunning() && !stop_requested &&
+                      !QtCommon::system->IsShuttingDown() &&
+                      (state & (Qt::ApplicationHidden | Qt::ApplicationInactive))) {
+          '@
+          $text = Swap-Text $text @'
+              QtCommon::system->SetShuttingDown(false);
+              game_list->setDisabled(true);
+          '@ @'
+              QtCommon::system->SetShuttingDown(false);
+              stop_requested = false;
+              game_list->setDisabled(true);
+          '@
+          $text = Swap-Text $text @'
+              if (QtCommon::system->IsShuttingDown()) {
+                  status_bar_update_timer.stop();
+          '@ @'
+              if (stop_requested || QtCommon::system->IsShuttingDown()) {
+                  status_bar_update_timer.stop();
+          '@
+          $text = Swap-Text $text @'
+              QtCommon::system->SetShuttingDown(true);
+              status_bar_update_timer.stop();
+          '@ @'
+              stop_requested = true;
+              status_bar_update_timer.stop();
+          '@
+          $text = Swap-Text $text @'
+              emulation_running = false;
+              current_game_version.clear();
+          '@ @'
+              emulation_running = false;
+              stop_requested = false;
+              current_game_version.clear();
+          '@
+          $text = Swap-Text $text @'
+              if (!emulation_running || QtCommon::system->IsShuttingDown()) {
+                  LOG_WARNING(Frontend, "Dropping HOME Menu launch
+          '@ @'
+              if (!emulation_running || stop_requested || QtCommon::system->IsShuttingDown()) {
+                  LOG_WARNING(Frontend, "Dropping HOME Menu launch
+          '@
+          $text = Swap-Text $text @'
+                  QtCommon::system->IsShuttingDown() || !render_window->isVisible()) {
+          '@ @'
+                  stop_requested || QtCommon::system->IsShuttingDown() || !render_window->isVisible()) {
+          '@
+          $text = Swap-Text $text @'
+              const bool state_ready = SaveStateActions::Ready(emulation_running && !is_paused, state_busy);
+          '@ @'
+              const bool state_ready =
+                  SaveStateActions::Ready(emulation_running && !stop_requested && !is_paused, state_busy);
+          '@
+          $text = Swap-Text $text @'
+              const bool running = emulation_running && QtCommon::emu_thread != nullptr &&
+                                   QtCommon::emu_thread->IsRunning() && !folder.empty();
+          '@ @'
+              const bool running = emulation_running && !stop_requested && QtCommon::emu_thread != nullptr &&
+                                   QtCommon::emu_thread->IsRunning() && !folder.empty();
+          '@
+          Save-Source $path $text
+
+          # P6-5: controller presses reach the dialogs on the interface thread. Qt allows no other for its widgets.
+          foreach ($path in 'lichii/applets/qt_software_keyboard.cpp', 'lichii/util/overlay_dialog.cpp') {
+              $text = Read-Source $path
+              $times = if ($path -like '*keyboard*') { 2 } else { 1 }
+              $text = Swap-Text $text @'
+                      TranslateButtonPress(button);
+          '@ @'
+                      QMetaObject::invokeMethod(
+                          this,
+                          [this, button] {
+                              if (isVisible()) {
+                                  TranslateButtonPress(button);
+                              }
+                          },
+                          Qt::QueuedConnection);
+          '@ $times
+              $text = Swap-Text $text "#include <QKeyEvent>`n" "#include <QKeyEvent>`n#include <QMetaObject>`n"
+              Save-Source $path $text
+          }
+
+          # P6-2: a double click on a shortcut starts the program once. Two windows write the same settings.
+          $path = 'lichii/main.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <algorithm>
+          #include <array>
+          #include <cstdio>
+          '@ @'
+          #include <algorithm>
+          #include <array>
+          #include <chrono>
+          #include <cstdio>
+          '@
+          $text = Swap-Text $text @'
+          #include <filesystem>
+          #include <string>
+          #include <string_view>
+          #include <system_error>
+          #include <vector>
+          #include <QApplication>
+          '@ @'
+          #include <filesystem>
+          #include <functional>
+          #include <string>
+          #include <string_view>
+          #include <system_error>
+          #include <thread>
+          #include <vector>
+          #include <QApplication>
+
+          '@
+          $text = Swap-Text $text @'
+              if (CheckEnvVars(&is_child)) {
+                  return 0;
+              }
+          '@ @'
+              if (CheckEnvVars(&is_child)) {
+                  return 0;
+              }
+
+          #ifdef _WIN32
+              // The same start of this same file in the last 3 seconds is the other half of a double click.
+              // The mark goes away by itself, so a restart after a hang is never held back.
+              {
+                  std::wstring file(32768, L'\0');
+                  file.resize(GetModuleFileNameW(nullptr, file.data(), static_cast<DWORD>(file.size())));
+                  const std::wstring name =
+                      L"Local\\LichiiStart" +
+                      std::to_wstring(std::hash<std::wstring>{}(file + GetCommandLineW()));
+                  const HANDLE mark = CreateMutexW(nullptr, FALSE, name.c_str());
+                  if (mark != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+                      CloseHandle(mark);
+                      return 0;
+                  }
+                  if (mark != nullptr) {
+                      std::thread([mark] {
+                          std::this_thread::sleep_for(std::chrono::seconds(3));
+                          CloseHandle(mark);
+                      }).detach();
+                  }
+              }
+          #endif
+          '@
+          Save-Source $path $text
+          'second review round edits applied'
+          git diff --stat | Select-Object -Last 1
+
+      - name: Apply the shader fixes of the review
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+          # The files are saved together at the end, after every edit has matched.
+          $edited = [ordered]@{}
+
+
+          # S1-2: the indexed attribute load has a vertex parameter in every stage whose call passes one.
+          $path = 'shader_recompiler/backend/spirv/spirv_emit_context.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  const bool is_array{stage == Stage::Geometry};
+                  const Id end_block{OpLabel()};
+          '@ @'
+                  // The stages for which EmitGetAttributeIndexed passes a vertex
+                  const bool is_array{stage == Stage::TessellationControl ||
+                                      stage == Stage::TessellationEval || stage == Stage::Geometry};
+                  const Id end_block{OpLabel()};
+          '@
+          $edited[$path] = $text
+
+          # S1-3: no gather offset for a cube, whose size query has two components and whose coordinates are a direction.
+          $path = 'shader_recompiler/backend/spirv/emit_spirv_image.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              case TextureType::ColorArray2D:
+              case TextureType::ColorCube:
+                  return calculate_coords(3);
+              default:
+                  return coords;
+          '@ @'
+              case TextureType::ColorArray2D:
+                  return calculate_coords(3);
+              default:
+                  // Cube coordinates are a direction: there is no texel to nudge them by.
+                  return coords;
+          '@
+          $edited[$path] = $text
+
+          # S1-11: IADD.PO is a + b + 1. Its two bits are not a negation of a.
+          $path = 'shader_recompiler/frontend/maxwell/translate/impl/integer_add.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              IADD(v, insn, op_b, iadd.neg_a != 0, po, iadd.sat != 0, iadd.x != 0, iadd.cc != 0);
+          '@ @'
+              const bool neg_a{!po && iadd.neg_a != 0};
+              IADD(v, insn, op_b, neg_a, po, iadd.sat != 0, iadd.x != 0, iadd.cc != 0);
+          '@
+          $edited[$path] = $text
+
+          # S1-11, Switch 2 side: a native -a - b was lowered to one IADD with both bits, which is .PO.
+          $path = 'shader_recompiler/frontend/ampere/lower_to_maxwell.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                      // Third source, optionally negated (bit 75; 63 and 72 negate b and a).
+                      if (insn.Bits(64, 8) != 255 && (insn.Bits(73, 4) & ~4U) == 0 && insn.Bits(77, 7) == 0x7f && insn.Bits(84, 7) == 0x7f) {
+                          const u32 b = operand(1, false);
+                          emit(0x5c10000000000000ULL | predicate | 250 | (u64{insn.Bits(24, 8)} << 8) |
+                              (u64{b} << 20) | (u64{negate_b} << 48) | (u64{insn.Bits(72, 1)} << 49));
+          '@ @'
+                      // Maxwell's IADD reads both negation bits together as .PO (a + b + 1): negate a first.
+                      u32 source_a = insn.Bits(24, 8), source_a_negated = insn.Bits(72, 1);
+                      if (negate_a && negate_b) {
+                          emit(0x5c10000000000000ULL | predicate | 250 | (u64{255} << 8) | (u64{source_a} << 20) | (u64{1} << 48));
+                          source_a = 250;
+                          source_a_negated = 0;
+                      }
+                      // Third source, optionally negated (bit 75; 63 and 72 negate b and a).
+                      if (insn.Bits(64, 8) != 255 && (insn.Bits(73, 4) & ~4U) == 0 && insn.Bits(77, 7) == 0x7f && insn.Bits(84, 7) == 0x7f) {
+                          const u32 b = operand(1, false);
+                          emit(0x5c10000000000000ULL | predicate | 250 | (u64{source_a} << 8) |
+                              (u64{b} << 20) | (u64{negate_b} << 48) | (u64{source_a_negated} << 49));
+          '@
+          $text = Swap-Text $text @'
+                          emit(base(0x5c10000000000000ULL) | (u64{insn.Bits(24, 8)} << 8) | (u64{b} << 20) |
+                              (u64{insn.Bits(63, 1)} << 48) | (u64{insn.Bits(72, 1)} << 49));
+          '@ @'
+                          emit(base(0x5c10000000000000ULL) | (u64{source_a} << 8) | (u64{b} << 20) |
+                              (u64{insn.Bits(63, 1)} << 48) | (u64{source_a_negated} << 49));
+          '@
+          $text = Swap-Text $text @'
+                          emit(base(0x5c10000000000000ULL) | (u64{insn.Bits(24, 8)} << 8) |
+                               (u64{insn.Bits(32, 8)} << 20) | (u64{insn.Bits(63, 1)} << 48) | (u64{insn.Bits(72, 1)} << 49));
+          '@ @'
+                          emit(base(0x5c10000000000000ULL) | (u64{source_a} << 8) |
+                               (u64{insn.Bits(32, 8)} << 20) | (u64{insn.Bits(63, 1)} << 48) | (u64{source_a_negated} << 49));
+          '@
+          $edited[$path] = $text
+
+          foreach ($path in $edited.Keys) { Save-Source $path $edited[$path] }
+          'review shader edits applied'
+          git diff --stat | Select-Object -Last 1
+
+      - name: Apply the fixes of the third review round
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+          # Q5-1: a game that stops under an open settings window does not leave its own values in the global settings.
+          $path = 'lichii/main_window.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              bool close_pending = false;
+          '@ @'
+              bool close_pending = false;
+              /// A settings window is open. A game that stops under it keeps its own values selected until
+              /// the window has saved, so they are not written as global ones.
+              bool settings_window_open = false;
+          '@
+          Save-Source $path $text
+
+          $path = 'lichii/main_window.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
+              QtCommon::system->HIDCore().ReloadInputDevices();
+              UpdateStatusButtons();
+              LOG_INFO(Frontend, "Emulation cleanup completed");
+          '@ @'
+              if (!settings_window_open) {
+                  Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
+              }
+              QtCommon::system->HIDCore().ReloadInputDevices();
+              UpdateStatusButtons();
+              LOG_INFO(Frontend, "Emulation cleanup completed");
+          '@
+          $text = Swap-Text $text @'
+              Settings::SetConfiguringGlobal(true);
+              UISettings::values.fullscreen = ui->action_Fullscreen->isChecked();
+          '@ @'
+              Settings::SetConfiguringGlobal(true);
+              settings_window_open = true;
+              const bool opened_in_game = emulation_running;
+              // Declared before the window, so it runs once the window is gone and the file is saved.
+              SCOPE_EXIT {
+                  settings_window_open = false;
+                  if (opened_in_game && !QtCommon::system->IsPoweredOn()) {
+                      // The game stopped under this window: OnEmulationStopped left this to us.
+                      Settings::RestoreGlobalState(false);
+                      if (!close_pending) {
+                          // The program is not ending, so the input devices are still wanted.
+                          QtCommon::system->HIDCore().ReloadInputDevices();
+                          UpdateStatusButtons();
+                      }
+                  }
+              };
+              UISettings::values.fullscreen = ui->action_Fullscreen->isChecked();
+          '@
+          $text = Swap-Text $text @'
+              Settings::SetConfiguringGlobal(false);
+              ConfigurePerGame dialog(this, title_id, file_name, vk_device_records, *QtCommon::system);
+          '@ @'
+              Settings::SetConfiguringGlobal(false);
+              settings_window_open = true;
+              const bool opened_in_game = emulation_running;
+              // Both ways out of this function restore the global state themselves.
+              SCOPE_EXIT {
+                  settings_window_open = false;
+                  if (opened_in_game && !close_pending && !QtCommon::system->IsPoweredOn()) {
+                      UpdateStatusButtons();
+                  }
+              };
+              ConfigurePerGame dialog(this, title_id, file_name, vk_device_records, *QtCommon::system);
+          '@
+          # "Reset to Defaults" after a game ended under the window must reach the global values. No effect while a game runs.
+          $text = Swap-Text $text @'
+                  config = std::make_unique<QtConfig>();
+                  UISettings::values.reset_to_defaults = false;
+          '@ @'
+                  Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
+                  config = std::make_unique<QtConfig>();
+                  UISettings::values.reset_to_defaults = false;
+          '@
+          Save-Source $path $text
+
+          # Q5-2: the Settings window opened during a game that has its own graphics card shows and saves the global card.
+          $path = 'lichii/configuration/configure_graphics.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              Settings::values.vulkan_device.SetGlobal(true);
+              auto const index
+          '@ @'
+              const bool device_used_global = Settings::values.vulkan_device.UsingGlobal();
+              Settings::values.vulkan_device.SetGlobal(true);
+              auto const index
+          '@
+          $text = Swap-Text $text @'
+                  case Settings::RendererBackend::Null:
+                      break;
+                  }
+              }
+          }
+
+          void ConfigureGraphics::changeEvent(QEvent* event) {
+          '@ @'
+                  case Settings::RendererBackend::Null:
+                      break;
+                  }
+              }
+              if (Settings::IsConfiguringGlobal()) {
+                  // The running game keeps its own card.
+                  Settings::values.vulkan_device.SetGlobal(device_used_global);
+              }
+          }
+
+          void ConfigureGraphics::changeEvent(QEvent* event) {
+          '@
+          $text = Swap-Text $text @'
+              vulkan_device = Settings::values.vulkan_device.GetValue(need_global);
+          '@ @'
+              vulkan_device =
+                  Settings::values.vulkan_device.GetValue(need_global || Settings::IsConfiguringGlobal());
+          '@
+          Save-Source $path $text
+
+          # Q1: cbuf - (cbuf + x) was folded to x, but it is -x. Only (cbuf + x) - cbuf is folded now.
+          $path = 'shader_recompiler/ir_opt/constant_propagation_pass.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              IR::Inst* op_a{inst.Arg(0).InstRecursive()};
+              IR::Inst* op_b{inst.Arg(1).InstRecursive()};
+              if (equal_cbuf(op_a, op_b)) {
+                  inst.ReplaceUsesWith(IR::Value{u32{0}});
+                  return;
+              }
+              // It's also possible a value is being added to a cbuf and then subtracted
+              if (op_b->GetOpcode() == IR::Opcode::IAdd32) {
+                  // Canonicalize local variables to simplify the following logic
+                  std::swap(op_a, op_b);
+              }
+              if (op_b
+          '@ @'
+              IR::Inst* const op_a{inst.Arg(0).InstRecursive()};
+              IR::Inst* const op_b{inst.Arg(1).InstRecursive()};
+              if (equal_cbuf(op_a, op_b)) {
+                  inst.ReplaceUsesWith(IR::Value{u32{0}});
+                  return;
+              }
+              // It's also possible a value is being added to a cbuf and then subtracted. The other way
+              // round, cbuf - (cbuf + x), is -x and stays as it is.
+              if (op_b
+          '@
+          Save-Source $path $text
+
+          # Q1: a carry whose sum goes to RZ was read back from RZ, so it was set whenever the constant was not 0.
+          $path = 'shader_recompiler/frontend/ampere/lower_to_maxwell.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                          emit(base(0x5c18000000000000ULL) | (u64{insn.Bits(24, 8)} << 8) |
+                               (u64{b} << 20) | (u64{insn.Bits(75, 5)} << 39));
+                          emit(0x5b60000000000000ULL | predicate | 7 | (u64{carry_out} << 3) |
+                               (dest << 8) | (u64{b} << 20) | (u64{7} << 39) | (u64{1} << 49));
+          '@ @'
+                          // Without a destination (RZ) the sum goes to R250, or there is nothing to compare.
+                          const u64 carry_source = dest == 255 ? u64{250} : dest;
+                          emit(0x5c18000000000000ULL | predicate | carry_source |
+                               (u64{insn.Bits(24, 8)} << 8) | (u64{b} << 20) | (u64{insn.Bits(75, 5)} << 39));
+                          emit(0x5b60000000000000ULL | predicate | 7 | (u64{carry_out} << 3) |
+                               (carry_source << 8) | (u64{b} << 20) | (u64{7} << 39) | (u64{1} << 49));
+          '@
+          $text = Swap-Text $text @'
+                          emit(base(0x5c10000000000000ULL) | (u64{insn.Bits(24, 8)} << 8) | (u64{b} << 20));
+                          emit(0x5b60000000000000ULL | predicate | 7 | (u64{insn.Bits(81, 3)} << 3) |
+                              (dest << 8) | (u64{b} << 20) | (u64{7} << 39) | (u64{1} << 49));
+          '@ @'
+                          // Without a destination (RZ) the sum goes to R250, or there is nothing to compare.
+                          const u64 carry_source = dest == 255 ? u64{250} : dest;
+                          emit(0x5c10000000000000ULL | predicate | carry_source |
+                               (u64{insn.Bits(24, 8)} << 8) | (u64{b} << 20));
+                          emit(0x5b60000000000000ULL | predicate | 7 | (u64{insn.Bits(81, 3)} << 3) |
+                               (carry_source << 8) | (u64{b} << 20) | (u64{7} << 39) | (u64{1} << 49));
+          '@
+          Save-Source $path $text
+
+          # Q4-1: a load puts back the memory list of the picture buffer that system screens share.
+          $path = 'core/hle/service/vi/shared_buffer_manager.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          namespace Kernel {
+          class KPageGroup;
+          class KReadableEvent;
+          } // namespace Kernel
+          '@ @'
+          namespace Core::SaveState {
+          class HostCapture;
+          }
+
+          namespace Kernel {
+          class KPageGroup;
+          class KReadableEvent;
+          } // namespace Kernel
+          '@
+          $text = Swap-Text $text @'
+              Result ClearAppletCaptureBuffer(s32 layer_index, u32 color);
+
+          private:
+          '@ @'
+              Result ClearAppletCaptureBuffer(s32 layer_index, u32 color);
+
+              /// A save state: the numbers of the buffer and the ends of its page list. The list itself is
+              /// kernel memory, which a load puts back.
+              void CaptureHostState(Core::SaveState::HostCapture& capture);
+
+          private:
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/vi/shared_buffer_manager.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <array>
+          #include <random>
+          '@ @'
+          #include <array>
+          #include <random>
+          #include <span>
+          #include <vector>
+          '@
+          $text = Swap-Text $text @'
+          #include "core/hle/service/vi/vi_results.h"
+          '@ @'
+          #include "core/hle/service/vi/vi_results.h"
+          #include "core/savestate/host_capture.h"
+          '@
+          $text = Swap-Text $text @'
+          SharedBufferManager::~SharedBufferManager() = default;
+          '@ @'
+          SharedBufferManager::~SharedBufferManager() = default;
+
+          void SharedBufferManager::CaptureHostState(Core::SaveState::HostCapture& capture) {
+              // As the backings in nx2_gsv.h: first the numbers, then the ends of the list. Always two
+              // pointers, so that a state with a buffer and one without have the same shape.
+              capture.State(
+                  [this] {
+                      std::scoped_lock lk{m_guard};
+                      return std::array<u64, 4>{m_next_buffer_id, m_display_id, m_buffer_id,
+                                                m_buffer_page_group ? u64{1} : u64{0}};
+                  },
+                  [this](const std::array<u64, 4>& saved) {
+                      std::scoped_lock lk{m_guard};
+                      m_next_buffer_id = saved[0];
+                      m_display_id = saved[1];
+                      m_buffer_id = saved[2];
+                      if (m_buffer_page_group) {
+                          // It gives up its list with no change to the list.
+                          m_buffer_page_group->AttachHostState({});
+                          m_buffer_page_group.reset();
+                      }
+                      if (saved[3] != 0) {
+                          auto& kernel = m_system.Kernel();
+                          m_buffer_page_group = std::make_unique<Kernel::KPageGroup>(
+                              kernel,
+                              std::addressof(kernel.GetSystemSystemResource().GetBlockInfoManager()));
+                      }
+                  },
+                  "the shared applet buffer");
+              capture.PointerState(
+                  [this] {
+                      std::scoped_lock lk{m_guard};
+                      std::vector<u64> ends(2);
+                      if (m_buffer_page_group) {
+                          const auto state = m_buffer_page_group->CopyHostState();
+                          ends[0] = reinterpret_cast<u64>(state.first_block);
+                          ends[1] = reinterpret_cast<u64>(state.last_block);
+                      }
+                      return ends;
+                  },
+                  [this](std::span<const u64> ends) {
+                      std::scoped_lock lk{m_guard};
+                      if (m_buffer_page_group && ends.size() == 2) {
+                          m_buffer_page_group->AttachHostState(
+                              {reinterpret_cast<Kernel::KBlockInfo*>(ends[0]),
+                               reinterpret_cast<Kernel::KBlockInfo*>(ends[1])});
+                      }
+                  });
+          }
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/vi/manager_root_service.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          class IApplicationDisplayService;
+          enum class Policy : u32;
+          '@ @'
+          class IApplicationDisplayService;
+          class SharedBufferManager;
+          enum class Policy : u32;
+          '@
+          $text = Swap-Text $text @'
+                  Policy policy);
+
+          private:
+          '@ @'
+                  Policy policy);
+
+              /// For a save state.
+              SharedBufferManager* GetSharedBufferManager() const;
+
+          private:
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/vi/manager_root_service.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                                                    Permission::Manager, policy));
+          }
+          '@ @'
+                                                    Permission::Manager, policy));
+          }
+
+          SharedBufferManager* IManagerRootService::GetSharedBufferManager() const {
+              return m_container->GetSharedBufferManager();
+          }
+          '@
+          Save-Source $path $text
+
+          $path = 'core/savestate/service_capture.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "core/hle/service/sockets/bsd.h"
+          '@ @'
+          #include "core/hle/service/sockets/bsd.h"
+          #include "core/hle/service/vi/manager_root_service.h"
+          #include "core/hle/service/vi/shared_buffer_manager.h"
+          '@
+          $text = Swap-Text $text @'
+                      nvdrv->GetModule()->CaptureHostState(capture);
+                  }
+          '@ @'
+                      nvdrv->GetModule()->CaptureHostState(capture);
+                  }
+                  if (const auto root =
+                          system.ServiceManager().GetService<Service::VI::IManagerRootService>("vi:m",
+                                                                                               false)) {
+                      root->GetSharedBufferManager()->CaptureHostState(capture);
+                  }
+          '@
+          Save-Source $path $text
+
+          # Q4-4: the message of a load while a system screen is open says what to do.
+          $path = 'core/savestate/kernel_image.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  return {{"error", "this machine has other anchors than the file"}};
+          '@ @'
+                  return {{"error", "the state does not fit this moment: close an open system screen (save "
+                                    "menu, keyboard), or load an in-game save first, and load again"}};
+          '@
+          Save-Source $path $text
+
+          # Q4-2, off unless EDEN_NX2_CLOSE_APPLET_GPU=1: the graphics devices that a system screen left open are closed at its
+          # end. A load needs the same number of them on both sides, so Ni no Kuni refuses a load at its title screen.
+          $path = 'core/hle/service/nvdrv/nvdrv_interface.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <memory>
+
+          #include "common/scratch_buffer.h"
+          '@ @'
+          #include <memory>
+          #include <vector>
+
+          #include "common/scratch_buffer.h"
+          '@
+          $text = Swap-Text $text @'
+              NvCore::SessionId session_id{};
+              Common::ScratchBuffer<u8> output_buffer;
+          '@ @'
+              NvCore::SessionId session_id{};
+              std::vector<DeviceFD> open_fds; ///< Opened through this object and not closed yet
+              Common::ScratchBuffer<u8> output_buffer;
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/nvdrv/nvdrv_interface.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "common/logging.h"
+          #include "common/scope_exit.h"
+          '@ @'
+          #include <cstdlib>
+
+          #include "common/logging.h"
+          #include "common/scope_exit.h"
+          '@
+          $text = Swap-Text $text @'
+              DeviceFD fd = nvdrv->Open(device_name, session_id);
+          '@ @'
+              DeviceFD fd = nvdrv->Open(device_name, session_id);
+              if (fd != INVALID_NVDRV_FD) {
+                  open_fds.push_back(fd);
+              }
+          '@
+          $text = Swap-Text $text @'
+              const auto result = nvdrv->Close(fd);
+          '@ @'
+              const auto result = nvdrv->Close(fd);
+              if (result == NvResult::Success) {
+                  std::erase(open_fds, fd);
+              }
+          '@
+          $text = Swap-Text $text @'
+              if (is_initialized) {
+                  auto& container = nvdrv->GetContainer();
+                  container.CloseSession(session_id);
+              }
+          '@ @'
+              if (is_initialized) {
+                  // Each applet has an object of its own, and most applets end without closing their
+                  // devices. Left open, they are in every later save state, and a load needs the same
+                  // number of them. At the end of a game everything goes anyway.
+                  static const bool close_left_open = [] {
+                      const char* const value = std::getenv("EDEN_NX2_CLOSE_APPLET_GPU");
+                      return value != nullptr && *value == '1';
+                  }();
+                  if (close_left_open && GetServiceName() == "nvdrv:a" && !system.IsShuttingDown()) {
+                      LOG_INFO(Service_NVDRV, "Closing {} devices that an applet left open", open_fds.size());
+                      for (const DeviceFD fd : open_fds) {
+                          nvdrv->CloseLeftOpen(fd);
+                      }
+                  }
+                  auto& container = nvdrv->GetContainer();
+                  container.CloseSession(session_id);
+              }
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/nvdrv/nvdrv.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              NvResult Close(DeviceFD fd);
+          '@ @'
+              NvResult Close(DeviceFD fd);
+
+              /// Closes a device that a process left open at its end. An address space stays in memory: its
+              /// channels and the work on the GPU thread hold plain pointers to it.
+              void CloseLeftOpen(DeviceFD fd);
+          '@
+          $text = Swap-Text $text @'
+              FilesContainerType open_files;
+          '@ @'
+              FilesContainerType open_files;
+              /// The address spaces of processes that have ended.
+              std::vector<std::shared_ptr<Devices::nvdevice>> retired_spaces;
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/nvdrv/nvdrv.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          NvResult Module::QueryEvent(DeviceFD fd, u32 event_id, Kernel::KEvent*& event) {
+          '@ @'
+          void Module::CloseLeftOpen(DeviceFD fd) {
+              const auto itr = open_files.find(fd);
+              if (itr == open_files.end()) {
+                  return;
+              }
+              if (itr->second->AddressSpaceAtStop() != nullptr) {
+                  retired_spaces.push_back(itr->second);
+                  open_files.erase(itr);
+                  return;
+              }
+              static_cast<void>(Close(fd));
+          }
+
+          NvResult Module::QueryEvent(DeviceFD fd, u32 event_id, Kernel::KEvent*& event) {
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/control/channel_state.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              bool initialized = false;
+          '@ @'
+              bool initialized = false;
+              /// Its device was closed. The channel stays, because queued work can still name it.
+              bool closed = false;
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/nvdrv/devices/nvhost_gpu.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          nvhost_gpu::~nvhost_gpu() {
+          '@ @'
+          nvhost_gpu::~nvhost_gpu() {
+              channel_state->closed = true;
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/savestate/gpu_state.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  return !channel->initialized || channel->memory_manager == nullptr || !channel->payload;
+          '@ @'
+                  return channel->closed || !channel->initialized || channel->memory_manager == nullptr ||
+                         !channel->payload;
+          '@
+          Save-Source $path $text
+          'third review round edits applied'
+          git diff --stat | Select-Object -Last 1
+
       - name: Exclude build directories from Windows Defender
         shell: pwsh
         run: |
@@ -3177,11 +4358,11 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-v6h-v1-
             base650-v6g-v1-
             base650-v6f-v1-
             base650-v6e-v1-
             base650-v6d-v1-
-            base650-v6c-v1-
             base650-v6-v1-
             base650-v5-v1-
             base650-
