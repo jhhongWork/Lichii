@@ -20,6 +20,7 @@ name: nnk-build
 # slowly (a GPU in a USB4 dock), the library search finds Korean and numbers, two hide-game fixes.
 # v6g: v6f, and states also keep the events and the video channels of the driver service (NieR:Automata).
 # v6h: v6g, with the fixes of the code review of 2026-12-28 (graphics and system, see the two last edit steps).
+# v6j: v6i with the fixes of the fourth review round and a library window that keeps its place (the three last edit steps).
 # v6i: v6h, with its two faster read paths off unless a switch turns them on (NieR:Automata's intro).
 # It also has the fixes of the second and third review rounds and three shader fixes (the three last edit steps).
 # Only this one is built now; the others are in earlier commits.
@@ -44,7 +45,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v6i
+          - variant: v6j
             later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
@@ -4289,6 +4290,2310 @@ jobs:
           '@
           Save-Source $path $text
           'third review round edits applied'
+          git diff --stat | Select-Object -Last 1
+
+      - name: Apply the system fixes of the fourth review round
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+          # T8-1 (#4185): the callback signals the guest before it marks the slot as done. A guest that waits again on the slot at once was refused.
+          # T4-1: the wait after three failures had no end when the game was stopped, and held the lock that a stop needs.
+          $path = 'core/hle/service/nvdrv/devices/nvhost_ctrl.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <bit>
+          #include <cstdlib>
+          #include <cstring>
+          '@ @'
+          #include <bit>
+          #include <chrono>
+          #include <cstdlib>
+          #include <cstring>
+          #include <thread>
+          '@
+          $text = Swap-Text $text @'
+                          host1x_syncpoint_manager.WaitHost(fence_id, target_value);
+                          system.UnstallApplication();
+          '@ @'
+                          // A stop ends this wait: nothing may reach the value any more by then.
+                          while (!host1x_syncpoint_manager.IsReadyHost(fence_id, target_value) &&
+                                 system.IsPoweredOn()) {
+                              std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                          }
+                          if (system.IsPoweredOn()) {
+                              system.UnstallApplication();
+                          }
+          '@
+          $text = Swap-Text $text @'
+                  if (events[slot].fails > 2) {
+                      {
+          '@ @'
+                  if (events[slot].fails > 2) {
+                      if (!system.IsPoweredOn()) {
+                          // Stalling now would stop the guest timer for the rest of the shutdown.
+                          params.value.raw = target_value;
+                          return true;
+                      }
+                      {
+          '@
+          $text = Swap-Text $text @'
+              if (event.IsBeingUsed()) {
+                  return NvResult::BadParameter;
+              }
+
+              if (check_failing()) {
+          '@ @'
+              // The callback of the last wait signals the event first and marks the slot as signalled after
+              // that. The guest can be back here in between: let the callback end. It takes no lock of ours.
+              if (!is_allocation &&
+                  event.status.load(std::memory_order_acquire) == EventState::Signalling) {
+                  host1x_syncpoint_manager.DeregisterHostAction(event.assigned_syncpt, event.wait_handle);
+              }
+
+              if (event.IsBeingUsed()) {
+                  return NvResult::BadParameter;
+              }
+
+              if (check_failing()) {
+          '@
+          Save-Source $path $text
+
+          # T4-2: with a full command queue the caller waited for a place without end, also when the GPU thread had already left.
+          $path = 'video_core/gpu_thread.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              state.queue.EmplaceWait(std::move(command_data), fence, block);
+          '@ @'
+              // The arguments are only moved from once there is a place.
+              const std::stop_token stop_token = thread.get_stop_token();
+              while (!state.queue.TryEmplace(std::move(command_data), fence, block)) {
+                  if (stop_token.stop_requested()) {
+                      // The GPU thread ends and takes nothing any more.
+                      return fence;
+                  }
+                  std::this_thread::sleep_for(std::chrono::microseconds{100});
+              }
+          '@
+          Save-Source $path $text
+
+          # T4-5: these flags shared one byte, so two threads that set different ones could undo each other.
+          # T10-2 (#4030, in place of T4-3): a stop waits, at most 2 s each, for services that still start and for those on host threads.
+          $path = 'core/core.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              bool exit_locked : 1 = false;
+              bool exit_requested : 1 = false;
+              bool nvdec_active : 1 = false;
+          '@ @'
+              // Set and read by different threads, so no bit fields.
+              std::atomic_bool exit_locked{};
+              std::atomic_bool exit_requested{};
+              std::atomic_bool nvdec_active{};
+          '@
+          $text = Swap-Text $text @'
+                      service_manager->Close();
+                  }
+                  kernel.CloseServices();
+                  if (guest_cores_started) {
+          '@ @'
+                      service_manager->Close();
+                  }
+                  if (guest_cores_started) {
+                      kernel.WaitForStartingServices();
+                      // The game can have been started by AM since the call above.
+                      kernel.SuspendEmulation(true);
+                  }
+                  kernel.CloseServices();
+                  if (guest_cores_started) {
+          '@
+          $text = Swap-Text $text @'
+                          service_manager->Close();
+                      }
+                  }
+                  applet_manager.DropPendingProcess();
+          '@ @'
+                          service_manager->Close();
+                      }
+                  }
+                  kernel.WaitForHostServices();
+                  applet_manager.DropPendingProcess();
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/kernel/kernel.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              /// Close all active services in use by the kernel instance.
+              void CloseServices();
+          '@ @'
+              /// Before CloseServices, waits until no service on the guest cores is in its start any more:
+              /// it may use the server of another one. Only for guest cores that run.
+              void WaitForStartingServices();
+
+              /// Close all active services in use by the kernel instance.
+              void CloseServices();
+          '@
+          $text = Swap-Text $text @'
+              void WaitForGuestServices();
+          '@ @'
+              void WaitForGuestServices();
+
+              /// After CloseServices, waits until the services on host threads are done with the kernel, the
+              /// service manager and Host1x, which are freed next.
+              void WaitForHostServices();
+          '@
+          Save-Source $path $text
+
+          # T10-1: threads that ended are finished on the worker thread, which uses the schedulers that Shutdown frees.
+          $path = 'core/hle/kernel/kernel.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <bitset>
+          #include <condition_variable>
+          '@ @'
+          #include <bitset>
+          #include <chrono>
+          #include <condition_variable>
+          '@
+          $text = Swap-Text $text @'
+                  CloseServices();
+
+                  if (application_process) {
+          '@ @'
+                  CloseServices();
+
+                  // The worker thread still finishes threads that ended, with what is freed below.
+                  for (int waited = 0; waited < 2000 && !worker_task_manager.IsIdle(); ++waited) {
+                      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                  }
+                  if (!worker_task_manager.IsIdle()) {
+                      LOG_WARNING(Kernel, "Ended threads were not finished before the shutdown");
+                  }
+
+                  if (application_process) {
+          '@
+          $text = Swap-Text $text @'
+                  services_closed = false;
+                  guest_services = 0;
+          '@ @'
+                  services_closed = false;
+                  guest_services = 0;
+                  starting_services.clear();
+          '@
+          $text = Swap-Text $text @'
+              std::condition_variable guest_services_changed;
+          '@ @'
+              /// The threads of the ones that have not come to RunServer yet, guarded by server_lock
+              ::Common::unordered_set<const KThread*> starting_services;
+              u32 host_services{}; ///< On host threads and not ended yet, guarded by server_lock
+              std::condition_variable services_changed;
+          '@
+          $text = Swap-Text $text @'
+          void KernelCore::WaitForGuestServices() {
+              using namespace std::chrono_literals;
+              std::unique_lock lk{impl->server_lock};
+              if (!impl->guest_services_changed.wait_for(lk, 2s, [&] { return impl->guest_services == 0; })) {
+                  LOG_WARNING(Kernel, "{} services did not return at shutdown", impl->guest_services);
+              }
+          }
+          '@ @'
+          void KernelCore::WaitForStartingServices() {
+              using namespace std::chrono_literals;
+              std::unique_lock lk{impl->server_lock};
+              if (!impl->services_changed.wait_for(lk, 2s, [&] { return impl->starting_services.empty(); })) {
+                  LOG_WARNING(Kernel, "{} services were still starting at shutdown",
+                              impl->starting_services.size());
+              }
+          }
+
+          void KernelCore::WaitForGuestServices() {
+              using namespace std::chrono_literals;
+              std::unique_lock lk{impl->server_lock};
+              if (!impl->services_changed.wait_for(lk, 2s, [&] { return impl->guest_services == 0; })) {
+                  LOG_WARNING(Kernel, "{} services did not return at shutdown", impl->guest_services);
+              }
+          }
+
+          void KernelCore::WaitForHostServices() {
+              using namespace std::chrono_literals;
+              std::unique_lock lk{impl->server_lock};
+              if (!impl->services_changed.wait_for(lk, 2s, [&] { return impl->host_services == 0; })) {
+                  LOG_WARNING(Kernel, "{} services on host threads did not end at shutdown",
+                              impl->host_services);
+              }
+          }
+          '@
+          $text = Swap-Text $text @'
+                  std::scoped_lock lk{impl->server_lock};
+                  if (impl->is_shutting_down || impl->services_closed) {
+          '@ @'
+                  std::scoped_lock lk{impl->server_lock};
+                  if (impl->starting_services.erase(GetCurrentThreadPointer(*this)) != 0) {
+                      impl->services_changed.notify_all();
+                  }
+                  if (impl->is_shutting_down || impl->services_closed) {
+          '@
+          $text = Swap-Text $text @'
+          static std::jthread RunHostThreadFunc(KernelCore& kernel, KProcess* process, std::string&& thread_name, std::function<void()>&& func) {
+          '@ @'
+          /// `running` is let go when the thread is done with everything else.
+          static std::jthread RunHostThreadFunc(KernelCore& kernel, KProcess* process,
+                                                std::string&& thread_name, std::function<void()>&& func,
+                                                std::shared_ptr<void> running = {}) {
+          '@
+          $text = Swap-Text $text @'
+              return std::jthread([&kernel, thread, thread_name_{std::move(thread_name)}, func_{std::move(func)}] {
+          '@ @'
+              return std::jthread([running_{std::move(running)}, &kernel, thread,
+                                   thread_name_{std::move(thread_name)}, func_{std::move(func)}] {
+          '@
+          $text = Swap-Text $text @'
+              // Run the host thread.
+              return RunHostThreadFunc(*this, process, std::move(process_name), std::move(func));
+          '@ @'
+              // WaitForHostServices counts it until its thread lets go of `running`.
+              {
+                  std::scoped_lock lk{impl->server_lock};
+                  ++impl->host_services;
+              }
+              std::shared_ptr<void> running{impl.get(), [](void* kernel_impl) {
+                                                auto& state = *static_cast<Impl*>(kernel_impl);
+                                                std::scoped_lock lk{state.server_lock};
+                                                --state.host_services;
+                                                state.services_changed.notify_all();
+                                            }};
+
+              // Run the host thread.
+              return RunHostThreadFunc(*this, process, std::move(process_name), std::move(func),
+                                       std::move(running));
+          '@
+          $text = Swap-Text $text @'
+                  std::scoped_lock lk{impl->server_lock};
+                  --impl->guest_services;
+                  impl->guest_services_changed.notify_all();
+          '@ @'
+                  std::scoped_lock lk{impl->server_lock};
+                  // One that returned without a server is not starting any more either.
+                  impl->starting_services.erase(GetCurrentThreadPointer(*this));
+                  --impl->guest_services;
+                  impl->services_changed.notify_all();
+          '@
+          $text = Swap-Text $text @'
+              // Register the new thread.
+              KThread::Register(*this, thread);
+
+              // Begin running the thread.
+              ASSERT(R_SUCCEEDED(thread->Run(*this)));
+          '@ @'
+              // Register the new thread.
+              KThread::Register(*this, thread);
+
+              {
+                  std::scoped_lock lk{impl->server_lock};
+                  impl->starting_services.insert(thread);
+              }
+
+              // Begin running the thread.
+              ASSERT(R_SUCCEEDED(thread->Run(*this)));
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/am/applet_manager.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              m_cv.wait(lk, [&] { return m_pending_process != nullptr; });
+          '@ @'
+              m_cv.wait(lk, [&] { return m_pending_process != nullptr; });
+              if (m_system.IsShuttingDown() && !m_system.IsPoweredOn()) {
+                  // The game was stopped before AM came to it. It stays pending: DropPendingProcess frees it.
+                  return;
+              }
+          '@
+          Save-Source $path $text
+
+          # T4-4: a screenshot key during the stop of a game used the renderer while the emulation thread freed it.
+          # T9-3: the full screen choice of a shortcut was saved as the general setting.
+          $path = 'lichii/main_window.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              void UpdateUISettings();
+          '@ @'
+              void UpdateUISettings();
+              void StoreFullscreenSetting();
+          '@
+          $text = Swap-Text $text @'
+              bool ingame_fullscreen = false;
+          '@ @'
+              bool ingame_fullscreen = false;
+              /// The full screen choice of the command line. It is not saved unless the user changes it.
+              std::optional<bool> fullscreen_from_launch;
+          '@
+          Save-Source $path $text
+
+          $path = 'lichii/main_window.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  if (!lp.filepath.empty() || lp.fullscreen) {
+                      ui->action_Fullscreen->setChecked(lp.fullscreen);
+                  }
+          '@ @'
+                  if (!lp.filepath.empty() || lp.fullscreen) {
+                      if (ui->action_Fullscreen->isChecked() != lp.fullscreen) {
+                          fullscreen_from_launch = lp.fullscreen;
+                      }
+                      ui->action_Fullscreen->setChecked(lp.fullscreen);
+                  }
+          '@
+          $text = Swap-Text $text @'
+              UISettings::values.fullscreen = ui->action_Fullscreen->isChecked();
+              // The tone the stylesheet and palette were last resolved with; the dialog previews others.
+          '@ @'
+              StoreFullscreenSetting();
+              // The tone the stylesheet and palette were last resolved with; the dialog previews others.
+          '@
+          $text = Swap-Text $text @'
+              UISettings::values.single_window_mode = ui->action_Single_Window_Mode->isChecked();
+              UISettings::values.fullscreen = ui->action_Fullscreen->isChecked();
+          '@ @'
+              UISettings::values.single_window_mode = ui->action_Single_Window_Mode->isChecked();
+              StoreFullscreenSetting();
+          '@
+          $text = Swap-Text $text @'
+          // TODO(crueter): Use this for game list stuff
+          void MainWindow::UpdateUISettings() {
+          '@ @'
+          void MainWindow::StoreFullscreenSetting() {
+              const bool checked = ui->action_Fullscreen->isChecked();
+              if (fullscreen_from_launch && *fullscreen_from_launch == checked) {
+                  return;
+              }
+              fullscreen_from_launch.reset();
+              UISettings::values.fullscreen = checked;
+          }
+
+          // TODO(crueter): Use this for game list stuff
+          void MainWindow::UpdateUISettings() {
+          '@
+          $text = Swap-Text $text @'
+          void MainWindow::OnCaptureScreenshot() {
+              if (QtCommon::emu_thread == nullptr || !QtCommon::emu_thread->IsRunning())
+                  return;
+          '@ @'
+          void MainWindow::OnCaptureScreenshot() {
+              // The renderer is freed during a stop, while the emulation thread still counts as running.
+              if (QtCommon::emu_thread == nullptr || !QtCommon::emu_thread->IsRunning() || stop_requested ||
+                  !QtCommon::system->IsPoweredOn())
+                  return;
+          '@
+          $text = Swap-Text $text @'
+                  OnStartGame();
+                  if (filename.isEmpty()) {
+                      return;
+                  }
+              }
+          #endif
+              render_window->CaptureScreenshot(filename);
+          '@ @'
+                  // The game can have ended while the file dialog was open.
+                  if (QtCommon::emu_thread == nullptr || stop_requested ||
+                      !QtCommon::system->IsPoweredOn()) {
+                      return;
+                  }
+                  OnStartGame();
+                  if (filename.isEmpty()) {
+                      return;
+                  }
+              }
+          #endif
+              render_window->CaptureScreenshot(filename);
+          '@
+          Save-Source $path $text
+
+          # T1-1: a save state keeps the buffer list of the simple sound output. Without it a load could lose a buffer for good.
+          $path = 'audio_core/device/audio_buffer.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          struct AudioBuffer {
+          '@ @'
+          struct AudioBuffer {
+              /// For save states (Common::SaveState::IsPlainData): no pointers and no padding.
+              static constexpr bool plain_data = true;
+
+          '@
+          Save-Source $path $text
+
+          $path = 'audio_core/device/audio_buffers.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <array>
+          #include <mutex>
+          '@ @'
+          #include <algorithm>
+          #include <array>
+          #include <mutex>
+          '@
+          $text = Swap-Text $text @'
+                  return buffers[index].end_timestamp;
+              }
+
+          private:
+          '@ @'
+                  return buffers[index].end_timestamp;
+              }
+
+              /// For a save state: the buffers in the order released, registered, appended.
+              std::vector<AudioBuffer> CopyBuffers(u32& released) const {
+                  std::scoped_lock l{lock};
+                  const s32 count{released_count + registered_count + appended_count};
+                  s32 index{appended_index - count};
+                  if (index < 0) {
+                      index += static_cast<s32>(N);
+                  }
+                  std::vector<AudioBuffer> all;
+                  for (s32 i = 0; i < count; i++) {
+                      all.push_back(buffers[index]);
+                      index = (index + 1) % static_cast<s32>(N);
+                  }
+                  released = static_cast<u32>(released_count);
+                  return all;
+              }
+
+              /// For a save state: `released` buffers that the game can fetch, then appended ones.
+              void SetBuffers(std::span<const AudioBuffer> all, size_t released, u64 next_timestamp) {
+                  std::scoped_lock l{lock};
+                  const size_t count{(std::min)(all.size(), N)};
+                  const size_t first{(std::min)(released, count)};
+                  for (auto& buffer : buffers) {
+                      buffer = AudioBuffer{};
+                      buffer.end_timestamp = next_timestamp;
+                  }
+                  std::copy_n(all.begin(), count, buffers.begin());
+                  released_count = static_cast<s32>(first);
+                  released_index = static_cast<s32>(first % N);
+                  registered_count = 0;
+                  registered_index = released_index;
+                  appended_count = static_cast<s32>(count - first);
+                  appended_index = static_cast<s32>(count % N);
+              }
+
+          private:
+          '@
+          Save-Source $path $text
+
+          $path = 'audio_core/device/device_session.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              void SetRingSize(u32 ring_size);
+
+          private:
+          '@ @'
+              void SetRingSize(u32 ring_size);
+
+              /// True while the session holds a reference to the process of the game.
+              bool HasProcess() const {
+                  return handle != nullptr;
+              }
+
+          private:
+          '@
+          Save-Source $path $text
+
+          $path = 'audio_core/out/audio_out_system.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <atomic>
+          #include <memory>
+          #include <span>
+          #include <string>
+          '@ @'
+          #include <array>
+          #include <atomic>
+          #include <memory>
+          #include <span>
+          #include <string>
+          #include <utility>
+          #include <vector>
+          '@
+          $text = Swap-Text $text @'
+              u64 GetPlayedSampleCount() const;
+
+          private:
+          '@ @'
+              u64 GetPlayedSampleCount() const;
+
+              /// For a save state: {runs, number of released buffers, the session holds the process}, the
+              /// volume, and the buffers in the order released, registered, appended.
+              using SavedState = std::pair<std::pair<std::array<u32, 3>, f32>, std::vector<AudioBuffer>>;
+              SavedState CopyState() const;
+              void RestoreState(const SavedState& saved);
+
+          private:
+          '@
+          Save-Source $path $text
+
+          $path = 'audio_core/out/audio_out_system.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "core/hle/kernel/k_event.h"
+          '@ @'
+          #include "core/hle/kernel/k_event.h"
+          #include "core/hle/kernel/k_process.h"
+          '@
+          $text = Swap-Text $text @'
+              return session->GetPlayedSampleCount();
+          }
+          '@ @'
+              return session->GetPlayedSampleCount();
+          }
+
+          System::SavedState System::CopyState() const {
+              SavedState saved;
+              u32 released{};
+              saved.second = buffers.CopyBuffers(released);
+              saved.first.first[0] = state == State::Started ? 1U : 0U;
+              saved.first.first[1] = released;
+              saved.first.first[2] = session->HasProcess() ? 1U : 0U;
+              saved.first.second = volume;
+              return saved;
+          }
+
+          void System::RestoreState(const SavedState& saved) {
+              const std::array<u32, 3> flags = saved.first.first;
+              const bool runs = flags[0] != 0;
+              const bool saved_process = flags[2] != 0;
+              const bool had_process = session->HasProcess();
+              volume = saved.first.second;
+              if (!runs && state == State::Started) {
+                  // As Stop, but with no signal: the event came from the file.
+                  session->Stop();
+                  session->SetVolume(0.0f);
+                  session->ClearBuffers();
+                  state = State::Stopped;
+              }
+              // The sound that a running stream still has plays to its end, and new buffers come after it.
+              // A stream that starts new counts from 0.
+              const bool keeps_stream = state == State::Started;
+              const u64 base = keeps_stream ? buffers.GetNextTimestamp() : 0;
+              std::vector<AudioBuffer> all = saved.second;
+              // A running output gives everything back as played: this always fits what the game believes.
+              const size_t released = runs ? all.size() : size_t{flags[1]};
+              u64 end = base;
+              for (size_t i = 0; i < all.size(); ++i) {
+                  all[i].start_timestamp = end;
+                  if (i >= released) {
+                      end += all[i].size / (channel_count * sizeof(s16));
+                  }
+                  all[i].end_timestamp = end;
+              }
+              buffers.SetBuffers(all, released, base);
+              if (runs) {
+                  if (keeps_stream) {
+                      session->SetVolume(volume);
+                  } else {
+                      static_cast<void>(Start());
+                  }
+              }
+              // The reference count of the process came from the file: it has the session's reference of
+              // the save and not the one of this machine.
+              if (had_process && !saved_process) {
+                  handle->Open(system.Kernel());
+              } else if (!had_process && saved_process) {
+                  handle->Close(system.Kernel());
+              }
+          }
+          '@
+          Save-Source $path $text
+
+          $path = 'audio_core/out/audio_out.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          namespace Core {
+          class System;
+          }
+          '@ @'
+          namespace Core {
+          class System;
+          }
+
+          namespace Core::SaveState {
+          class HostCapture;
+          }
+          '@
+          $text = Swap-Text $text @'
+              u64 GetPlayedSampleCount() const;
+
+          private:
+          '@ @'
+              u64 GetPlayedSampleCount() const;
+
+              /// A save state: the list of buffers is host memory.
+              void CaptureHostState(Core::SaveState::HostCapture& capture);
+
+          private:
+          '@
+          Save-Source $path $text
+
+          $path = 'audio_core/out/audio_out.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "core/hle/kernel/k_event.h"
+          '@ @'
+          #include "core/hle/kernel/k_event.h"
+          #include "core/savestate/host_capture.h"
+          '@
+          $text = Swap-Text $text @'
+              return system.GetPlayedSampleCount();
+          }
+          '@ @'
+              return system.GetPlayedSampleCount();
+          }
+
+          void Out::CaptureHostState(Core::SaveState::HostCapture& capture) {
+              capture.State(
+                  [this] {
+                      std::scoped_lock l{parent_mutex};
+                      return system.CopyState();
+                  },
+                  [this](const System::SavedState& saved) {
+                      std::scoped_lock l{parent_mutex};
+                      system.RestoreState(saved);
+                  },
+                  "audio output buffers");
+          }
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/audio/audio_out.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              ~IAudioOut() override;
+          '@ @'
+              ~IAudioOut() override;
+
+              /// A save state: the list of buffers is host memory.
+              void CaptureHostState(Core::SaveState::HostCapture& capture) override;
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/audio/audio_out.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          Result IAudioOut::GetAudioOutState(Out<u32> out_state) {
+          '@ @'
+          void IAudioOut::CaptureHostState(Core::SaveState::HostCapture& capture) {
+              impl->CaptureHostState(capture);
+          }
+
+          Result IAudioOut::GetAudioOutState(Out<u32> out_state) {
+          '@
+          Save-Source $path $text
+
+          # T2-1: a movie picture copied back from the GPU decoder lost its timestamp and its colour description.
+          $path = 'video_core/host1x/ffmpeg.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                      LOG_ERROR(HW_GPU, "av_hwframe_transfer_data error: {}", AVError(ret));
+                      return {};
+                  }
+          '@ @'
+                      LOG_ERROR(HW_GPU, "av_hwframe_transfer_data error: {}", AVError(ret));
+                      return {};
+                  }
+                  // The transfer copies only the pixels: take the timestamp and the colour description too.
+                  if (const int ret = av_frame_copy_props(m_final_frame->GetFrame(),
+                                                          intermediate_frame->GetFrame());
+                      ret < 0) {
+                      LOG_ERROR(HW_GPU, "av_frame_copy_props error: {}", AVError(ret));
+                  }
+          '@
+          Save-Source $path $text
+
+          # T2-2: a quantizer change in a VP9 header has a sign bit, which was missing.
+          $path = 'video_core/host1x/codecs/vp9.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              if (delta_coded) {
+                  WriteBits(value, 4);
+              }
+          '@ @'
+              if (delta_coded) {
+                  // Four bits of size, then the sign. The register field has 8 bits.
+                  WriteS(static_cast<s8>(value), 4);
+              }
+          '@
+          Save-Source $path $text
+
+          # T6-1: the index without special Miis counted the Mii itself too, so it was one too high.
+          $path = 'core/hle/service/mii/mii_database_manager.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              for (std::size_t i = 0; i <= index; ++i) {
+                  const auto& store_data = database.Get(i);
+          '@ @'
+              for (std::size_t i = 0; i < index; ++i) {
+                  const auto& store_data = database.Get(i);
+          '@
+          Save-Source $path $text
+
+          # T6-2: a Mii written to an amiibo got the shape of its eyebrows for its eyes.
+          $path = 'core/hle/service/mii/types/ver3_store_data.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              appearance_bits4.eye_aspect.Assign(store_data.GetEyebrowAspect());
+          '@ @'
+              appearance_bits4.eye_aspect.Assign(store_data.GetEyeAspect());
+          '@
+          Save-Source $path $text
+
+          # T7-1: a controller that comes back takes its old port, so two equal ones keep their players.
+          # T7-2: a controller that went silent in play is dropped by SDL after 3 s; no restart of its sensors before that, which blocks.
+          # T7-3: the sensors of a new controller were switched on, off and on again.
+          $path = 'input_common/drivers/sdl_driver.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  last_motion_report = std::chrono::steady_clock::now();
+                  motion_stall_retry = InitialMotionStallRetry;
+          '@ @'
+                  last_motion_report = std::chrono::steady_clock::now();
+                  motion_stall_retry = LiveMotionStallRetry;
+          '@
+          $text = Swap-Text $text @'
+              SDL_Joystick* GetSDLJoystick() const {
+                  return sdl_joystick.get();
+              }
+          '@ @'
+              /// Serial number of the device last connected here, empty when it has none.
+              /// Guarded by SDLDriver::joystick_map_mutex.
+              const std::string& GetLastSerial() const {
+                  return last_serial;
+              }
+
+              void SetLastSerial(std::string serial) {
+                  last_serial = std::move(serial);
+              }
+
+              SDL_Joystick* GetSDLJoystick() const {
+                  return sdl_joystick.get();
+              }
+          '@
+          $text = Swap-Text $text @'
+                      last_motion_update = 0;
+                      motion_error_count = 0;
+          '@ @'
+                      last_motion_update = 0;
+                      motion_error_count = 0;
+                      motion_stall_retry = InitialMotionStallRetry;
+          '@
+          $text = Swap-Text $text @'
+              static constexpr std::chrono::milliseconds InitialMotionStallRetry{1000};
+          '@ @'
+              static constexpr std::chrono::milliseconds InitialMotionStallRetry{1000};
+              /// Once reports came. Longer than the 3 s after which SDL drops a silent Bluetooth controller,
+              /// because a restart waits for answers that such a controller does not send.
+              static constexpr std::chrono::milliseconds LiveMotionStallRetry{4000};
+          '@
+          $text = Swap-Text $text @'
+              BasicMotion motion;
+
+              std::mutex haptics_mutex;
+          '@ @'
+              BasicMotion motion;
+              std::string last_serial;
+
+              std::mutex haptics_mutex;
+          '@
+          $text = Swap-Text $text @'
+              std::scoped_lock lock{joystick_map_mutex};
+              auto& joystick_guid_list = joystick_map[guid];
+              const auto joystick_it =
+                  std::find_if(joystick_guid_list.begin(), joystick_guid_list.end(),
+                               [](const auto& joystick) { return !joystick->GetSDLJoystick(); });
+
+              std::shared_ptr<SDLJoystick> joystick;
+              if (joystick_it != joystick_guid_list.end()) {
+                  joystick = *joystick_it;
+                  joystick->SetSDLJoystick(sdl_joystick, sdl_gamecontroller);
+              } else {
+                  const int port = static_cast<int>(joystick_guid_list.size());
+                  joystick = std::make_shared<SDLJoystick>(guid, port, sdl_joystick, sdl_gamecontroller);
+                  PreSetController(joystick->GetPadIdentifier());
+                  joystick_guid_list.emplace_back(joystick);
+              }
+              joystick->EnableMotion();
+          '@ @'
+              const char* const serial_text = SDL_GetJoystickSerial(sdl_joystick);
+              std::string serial = serial_text != nullptr ? serial_text : "";
+
+              std::scoped_lock lock{joystick_map_mutex};
+              auto& joystick_guid_list = joystick_map[guid];
+              // A controller that comes back takes its old port again, so two equal ones keep their players.
+              auto joystick_it = joystick_guid_list.end();
+              if (!serial.empty()) {
+                  joystick_it = std::find_if(joystick_guid_list.begin(), joystick_guid_list.end(),
+                                             [&serial](const auto& entry) {
+                                                 return !entry->GetSDLJoystick() &&
+                                                        entry->GetLastSerial() == serial;
+                                             });
+              }
+              if (joystick_it == joystick_guid_list.end()) {
+                  joystick_it = std::find_if(joystick_guid_list.begin(), joystick_guid_list.end(),
+                                             [](const auto& entry) { return !entry->GetSDLJoystick(); });
+              }
+
+              std::shared_ptr<SDLJoystick> joystick;
+              if (joystick_it != joystick_guid_list.end()) {
+                  joystick = *joystick_it;
+                  joystick->SetSDLJoystick(sdl_joystick, sdl_gamecontroller);
+                  joystick->EnableMotion();
+              } else {
+                  const int port = static_cast<int>(joystick_guid_list.size());
+                  // The constructor enables the motion sensors.
+                  joystick = std::make_shared<SDLJoystick>(guid, port, sdl_joystick, sdl_gamecontroller);
+                  PreSetController(joystick->GetPadIdentifier());
+                  joystick_guid_list.emplace_back(joystick);
+              }
+              joystick->SetLastSerial(std::move(serial));
+          '@
+          Save-Source $path $text
+
+          # T7-4: the scan for Switch 2 controllers never ended and takes radio time from Bluetooth controllers and headsets.
+          $path = 'input_common/drivers/switch2_ble.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          constexpr auto WatcherCheckInterval = std::chrono::seconds{1};
+          '@ @'
+          constexpr auto WatcherCheckInterval = std::chrono::seconds{1};
+          // An active scan takes radio time from Bluetooth controllers and headsets: it runs all the time
+          // only at first, then for a short part of each cycle.
+          constexpr auto FullScanTime = std::chrono::minutes{2};
+          constexpr auto ScanCycle = std::chrono::seconds{30};
+          constexpr auto ScanTime = std::chrono::seconds{5};
+          '@
+          $text = Swap-Text $text @'
+                  auto next_watcher_check = Clock::now() + WatcherCheckInterval;
+          '@ @'
+                  auto next_watcher_check = Clock::now() + WatcherCheckInterval;
+                  const auto scan_start = Clock::now();
+          '@
+          $text = Swap-Text $text @'
+                              RestartWatcher(watcher);
+          '@ @'
+                              const auto scan_age = now - scan_start;
+                              UpdateWatcher(watcher, scan_age < FullScanTime ||
+                                                         (scan_age % ScanCycle) < ScanTime);
+          '@
+          $text = Swap-Text $text @'
+              static void RestartWatcher(const BluetoothLEAdvertisementWatcher& watcher) {
+                  const auto status = watcher.Status();
+                  if (status != BluetoothLEAdvertisementWatcherStatus::Stopped &&
+                      status != BluetoothLEAdvertisementWatcherStatus::Aborted) {
+                      return;
+                  }
+                  try {
+                      watcher.Start();
+                  } catch (const winrt::hresult_error&) {
+                  }
+              }
+          '@ @'
+              static void UpdateWatcher(const BluetoothLEAdvertisementWatcher& watcher, bool scan) {
+                  const auto status = watcher.Status();
+                  try {
+                      if (!scan) {
+                          if (status == BluetoothLEAdvertisementWatcherStatus::Started) {
+                              watcher.Stop();
+                          }
+                          return;
+                      }
+                      if (status == BluetoothLEAdvertisementWatcherStatus::Stopped ||
+                          status == BluetoothLEAdvertisementWatcherStatus::Aborted) {
+                          watcher.Start();
+                      }
+                  } catch (const winrt::hresult_error&) {
+                  }
+              }
+          '@
+          Save-Source $path $text
+
+          # T7-5 and T9-6: a controller hotkey that is still held ran again when another button was pressed.
+          $path = 'lichii/hotkeys.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              if (player_npad_buttons == button_sequence.npad.raw &&
+                  player_capture_buttons == button_sequence.capture.raw &&
+                  player_home_buttons == button_sequence.home.raw && !active) {
+                  // Force user to press the home or capture button again
+                  active = true;
+                  emit Activated();
+                  return;
+              }
+              active = false;
+          }
+          '@ @'
+              const bool held = player_npad_buttons == button_sequence.npad.raw &&
+                                player_capture_buttons == button_sequence.capture.raw &&
+                                player_home_buttons == button_sequence.home.raw;
+              // The buttons must be released before the hotkey can run again.
+              const bool trigger = held && !active;
+              active = held;
+              if (trigger) {
+                  emit Activated();
+              }
+          }
+          '@
+          Save-Source $path $text
+
+          # T9-1: a user name of 11 or more Korean letters has more bytes than the field and wrote past it.
+          $path = 'lichii/configuration/configure_profile_manager.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                          const auto username_std = new_username.toStdString();
+                          std::fill(profile.username.begin(), profile.username.end(), '\0');
+          '@ @'
+                          auto username_std = new_username.toStdString();
+                          // The field has 32 bytes; a Korean letter takes 3. Cut between two letters.
+                          if (username_std.size() > profile.username.size()) {
+                              std::size_t length = profile.username.size();
+                              while (length > 0 && (static_cast<u8>(username_std[length]) & 0xC0) == 0x80) {
+                                  --length;
+                              }
+                              username_std.resize(length);
+                          }
+                          std::fill(profile.username.begin(), profile.username.end(), '\0');
+          '@
+          Save-Source $path $text
+
+          # T9-1, same family: the name of a new user stays inside the field, but was cut inside a letter.
+          $path = 'core/hle/service/acc/profile_manager.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              if (username.size() > username_output.size()) {
+                  std::copy_n(username.begin(), username_output.size(), username_output.begin());
+              } else {
+          '@ @'
+              if (username.size() > username_output.size()) {
+                  // Cut between two letters: the bytes after the first one of a letter are 10xxxxxx.
+                  std::size_t length = username_output.size();
+                  while (length > 0 && (static_cast<u8>(username[length]) & 0xC0) == 0x80) {
+                      --length;
+                  }
+                  std::copy_n(username.begin(), length, username_output.begin());
+              } else {
+          '@
+          Save-Source $path $text
+
+          # T9-2: Windows reads a plain string path in the code page of the PC, not as UTF-8. Korean mod names and folders failed or came out wrong.
+          $path = 'qt_common/util/mod.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <QCoreApplication>
+          #include "frontend_common/mod_manager.h"
+          '@ @'
+          #include <QCoreApplication>
+          #include "common/fs/fs_util.h"
+          #include "frontend_common/mod_manager.h"
+          '@
+          $text = Swap-Text $text @'
+                      qpaths << QString::fromStdString(path.string());
+          '@ @'
+                      qpaths << QString::fromStdString(Common::FS::PathToUTF8String(path));
+          '@
+          $text = Swap-Text $text @'
+                  if (!paths.empty() && std_path.string().find("atmosphere") == std::string::npos)
+                      default_name = QString::fromStdString(std_path.filename().string());
+          '@ @'
+                  if (!paths.empty() &&
+                      Common::FS::PathToUTF8String(std_path).find("atmosphere") == std::string::npos)
+                      default_name =
+                          QString::fromStdString(Common::FS::PathToUTF8String(std_path.filename()));
+          '@
+          $text = Swap-Text $text @'
+                      const auto mod_dir = fs::temp_directory_path() / "eden" / "mod" / name.toStdString();
+          '@ @'
+                      const auto mod_dir = fs::temp_directory_path() / "eden" / "mod" /
+                                           fs::path{Common::FS::ToU8String(name.toStdString())};
+          '@
+          $text = Swap-Text $text @'
+                          LOG_ERROR(Frontend, "Failed to create temporary directory {}", tmp.string());
+          '@ @'
+                          LOG_ERROR(Frontend, "Failed to create temporary directory {}",
+                                    Common::FS::PathToUTF8String(tmp));
+          '@
+          $text = Swap-Text $text @'
+                      for (const auto& entry : fs::directory_iterator(root.toStdString())) {
+          '@ @'
+                      for (const auto& entry :
+                           fs::directory_iterator(fs::path{Common::FS::ToU8String(root.toStdString())})) {
+          '@
+          $text = Swap-Text $text @'
+                      const auto new_path = std_path.parent_path() / name.toStdString();
+          '@ @'
+                      const auto new_path =
+                          std_path.parent_path() / fs::path{Common::FS::ToU8String(name.toStdString())};
+          '@
+          $text = Swap-Text $text @'
+                  return {QString::fromStdString(std_path.string())};
+          '@ @'
+                  return {QString::fromStdString(Common::FS::PathToUTF8String(std_path))};
+          '@
+          $text = Swap-Text $text @'
+                                                  .arg(QString::fromStdString(tmp.string())));
+          '@ @'
+                                                  .arg(QString::fromStdString(
+                                                      Common::FS::PathToUTF8String(tmp))));
+          '@
+          $text = Swap-Text $text @'
+              QString qCacheDir = QString::fromStdString(tmp.string());
+          '@ @'
+              QString qCacheDir = QString::fromStdString(Common::FS::PathToUTF8String(tmp));
+          '@
+          Save-Source $path $text
+
+          $path = 'frontend_common/mod_manager.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "common/fs/fs_types.h"
+          '@ @'
+          #include "common/fs/fs_types.h"
+          #include "common/fs/fs_util.h"
+          '@
+          $text = Swap-Text $text @'
+                  const auto name = entry.path().filename().string();
+          '@ @'
+                  const auto name = Common::FS::PathToUTF8String(entry.path().filename());
+          '@
+          $text = Swap-Text $text @'
+                      LOG_ERROR(Frontend, "Mod source {} is inside its target", path.string());
+          '@ @'
+                      LOG_ERROR(Frontend, "Mod source {} is inside its target",
+                                Common::FS::PathToUTF8String(path));
+          '@
+          $text = Swap-Text $text @'
+              LOG_INFO(Frontend, "Copied mod from {} to {}", path.string(), mod_dir.string());
+          '@ @'
+              LOG_INFO(Frontend, "Copied mod from {} to {}", Common::FS::PathToUTF8String(path),
+                       Common::FS::PathToUTF8String(mod_dir));
+          '@
+          Save-Source $path $text
+
+          $path = 'lichii/configuration/configure_per_game_addons.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "common/common_types.h"
+          '@ @'
+          #include "common/common_types.h"
+          #include "common/fs/fs_util.h"
+          '@
+          $text = Swap-Text $text @'
+                  if (FrontendCommon::InstallMod(mod.toStdString(), title_id, true) ==
+          '@ @'
+                  if (FrontendCommon::InstallMod(Common::FS::ToU8String(mod.toStdString()), title_id, true) ==
+          '@
+          Save-Source $path $text
+
+          # T9-2, the same for the move of the saves: they went to a folder with a wrong name.
+          $path = 'lichii/configuration/configure_filesystem.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "common/fs/fs.h"
+          '@ @'
+          #include "common/fs/fs.h"
+          #include "common/fs/fs_util.h"
+          '@
+          $text = Swap-Text $text @'
+              const fs::path source_save_dir = fs::path(from_path.toStdString()) / "user" / "save";
+              const fs::path dest_save_dir = fs::path(to_path.toStdString()) / "user" / "save";
+          '@ @'
+              const fs::path source_save_dir =
+                  fs::path{Common::FS::ToU8String(from_path.toStdString())} / "user" / "save";
+              const fs::path dest_save_dir =
+                  fs::path{Common::FS::ToU8String(to_path.toStdString())} / "user" / "save";
+          '@
+          $text = Swap-Text $text @'
+                                .arg(QString::fromStdString(source_save_dir.string()))
+                                .arg(QString::fromStdString(dest_save_dir.string()));
+          '@ @'
+                                .arg(QString::fromStdString(Common::FS::PathToUTF8String(source_save_dir)))
+                                .arg(QString::fromStdString(Common::FS::PathToUTF8String(dest_save_dir)));
+          '@ 2
+          Save-Source $path $text
+
+          # #4091 (in place of K2-3): the observer of an applet's process keeps the applet and the process until it has seen the end.
+          $path = 'core/hle/service/am/applet.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              std::optional<ProcessHolder> process_holder;
+          '@ ''
+          $text = Swap-Text $text @'
+              std::unique_ptr<Process> process;
+
+              bool is_process_running{};
+          '@ @'
+              std::unique_ptr<Process> process;
+              bool is_process_running{};
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/am/process_holder.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "core/hle/service/os/multi_wait_holder.h"
+
+          namespace Service {
+          class Process;
+          }
+          '@ @'
+          #include <memory>
+
+          #include "core/hle/service/os/multi_wait_holder.h"
+
+          namespace Kernel {
+          class KernelCore;
+          class KProcess;
+          } // namespace Kernel
+          '@
+          $text = Swap-Text $text @'
+          class ProcessHolder : public MultiWaitHolder, public Common::IntrusiveListBaseNode<ProcessHolder> {
+          public:
+              explicit ProcessHolder(Applet& applet, Process& process);
+              ~ProcessHolder();
+
+              Applet& GetApplet() const {
+                  return m_applet;
+              }
+
+              Process& GetProcess() const {
+                  return m_process;
+              }
+
+          private:
+              Applet& m_applet;
+              Process& m_process;
+          };
+          '@ @'
+          /// The wait for the process of an applet. It holds a reference to both: the window system can let
+          /// go of the applet, or give it a new process, before the observer comes to the last signal.
+          class ProcessHolder : public MultiWaitHolder, public Common::IntrusiveListBaseNode<ProcessHolder> {
+          public:
+              explicit ProcessHolder(Kernel::KernelCore& kernel, std::shared_ptr<Applet> applet);
+              ~ProcessHolder();
+
+              const std::shared_ptr<Applet>& GetApplet() const {
+                  return m_applet;
+              }
+
+              /// The process this waits for, which is not the applet's any more after a restart of it.
+              Kernel::KProcess& GetProcess() const {
+                  return *m_process;
+              }
+
+          private:
+              Kernel::KernelCore& m_kernel;
+              std::shared_ptr<Applet> m_applet;
+              Kernel::KProcess* m_process;
+          };
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/am/process_holder.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "core/hle/kernel/k_process.h"
+          #include "core/hle/service/am/process_holder.h"
+          '@ @'
+          #include <utility>
+
+          #include "common/assert.h"
+          #include "core/hle/kernel/k_process.h"
+          #include "core/hle/service/am/applet.h"
+          #include "core/hle/service/am/process_holder.h"
+          '@
+          $text = Swap-Text $text @'
+          ProcessHolder::ProcessHolder(Applet& applet, Process& process)
+              : MultiWaitHolder(process.GetHandle()), m_applet(applet), m_process(process) {}
+
+          ProcessHolder::~ProcessHolder() = default;
+          '@ @'
+          ProcessHolder::ProcessHolder(Kernel::KernelCore& kernel, std::shared_ptr<Applet> applet)
+              : MultiWaitHolder(applet->process->GetHandle()), m_kernel(kernel), m_applet(std::move(applet)),
+                m_process(m_applet->process->GetHandle()) {
+              // This can't fail: the applet has a reference of its own at this time.
+              ASSERT(m_process->Open(m_kernel));
+          }
+
+          ProcessHolder::~ProcessHolder() {
+              m_process->Close(m_kernel);
+          }
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/am/event_observer.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "common/polyfill_thread.h"
+          '@ @'
+          #include <memory>
+
+          #include "common/polyfill_thread.h"
+          '@
+          $text = Swap-Text $text @'
+              void TrackAppletProcess(Applet& applet);
+          '@ @'
+              void TrackAppletProcess(std::shared_ptr<Applet> applet);
+          '@
+          $text = Swap-Text $text @'
+              void OnProcessEvent(ProcessHolder* holder);
+              void DestroyAppletProcessHolderLocked(ProcessHolder* holder);
+          '@ @'
+              void OnProcessEvent(ProcessHolder* holder);
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/am/event_observer.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "core/core.h"
+          #include "core/hle/kernel/k_event.h"
+          #include "core/hle/service/am/applet.h"
+          #include "core/hle/service/am/event_observer.h"
+          '@ @'
+          #include <utility>
+
+          #include "core/core.h"
+          #include "core/hle/kernel/k_event.h"
+          #include "core/hle/kernel/k_process.h"
+          #include "core/hle/service/am/applet.h"
+          #include "core/hle/service/am/event_observer.h"
+          #include "core/hle/service/am/process_holder.h"
+          '@
+          $text = Swap-Text $text @'
+          void EventObserver::TrackAppletProcess(Applet& applet) {
+              // Don't observe dummy processes.
+              if (!applet.process->IsInitialized()) {
+          '@ @'
+          void EventObserver::TrackAppletProcess(std::shared_ptr<Applet> applet) {
+              // Don't observe dummy processes.
+              if (!applet->process->IsInitialized()) {
+          '@
+          $text = Swap-Text $text @'
+              auto* holder = new ProcessHolder(applet, *applet.process);
+          '@ @'
+              auto* holder = new ProcessHolder(m_system.Kernel(), std::move(applet));
+          '@
+          $text = Swap-Text $text @'
+              // Check process state.
+              auto& applet = holder->GetApplet();
+              auto& process = holder->GetProcess();
+              {
+                  std::scoped_lock lk{m_lock, applet.lock};
+                  if (process.IsTerminated()) {
+                      // Destroy the holder.
+                      this->DestroyAppletProcessHolderLocked(holder);
+                  } else {
+                      // Reset signaled state.
+                      process.ResetSignal();
+          '@ @'
+              // Both go away after the locks: the last reference to the applet frees one of these locks.
+              const std::shared_ptr<Applet> applet = holder->GetApplet();
+              std::unique_ptr<ProcessHolder> finished_holder;
+
+              // Check process state.
+              {
+                  std::scoped_lock lk{m_lock, applet->lock};
+                  auto& process = holder->GetProcess();
+                  if (process.IsTerminated()) {
+                      // Take the holder out of the owned list.
+                      m_process_holder_list.erase(m_process_holder_list.iterator_to(*holder));
+                      finished_holder.reset(holder);
+                  } else {
+                      // Reset signaled state.
+                      process.Reset(m_system.Kernel());
+          '@
+          $text = Swap-Text $text @'
+                  applet.is_process_running = process.IsRunning();
+          '@ @'
+                  applet->is_process_running = applet->process->IsRunning();
+          '@
+          $text = Swap-Text $text @'
+          void EventObserver::DestroyAppletProcessHolderLocked(ProcessHolder* holder) {
+              // Remove from owned list.
+              m_process_holder_list.erase(m_process_holder_list.iterator_to(*holder));
+              // Destroy and free.
+              delete holder;
+          }
+
+          '@ ''
+          Save-Source $path $text
+
+          $path = 'core/hle/service/am/window_system.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              bool RestartAppletProcessLocked(Applet* applet);
+          '@ @'
+              bool RestartAppletProcessLocked(const std::shared_ptr<Applet>& applet);
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/am/window_system.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  m_event_observer->TrackAppletProcess(*applet);
+                  m_applets.emplace(applet->aruid.pid, std::move(applet));
+          '@ @'
+                  m_event_observer->TrackAppletProcess(applet);
+                  m_applets.emplace(applet->aruid.pid, std::move(applet));
+          '@
+          $text = Swap-Text $text @'
+                  const auto& [aruid, applet] = *it;
+
+                  std::scoped_lock lk{applet->lock};
+
+                  if (!applet->process->IsTerminated()) {
+          '@ @'
+                  const u64 aruid = it->first;
+                  // Not the map's own: with that one gone, the applet and its lock could end under the lock.
+                  const std::shared_ptr<Applet> applet = it->second;
+
+                  std::scoped_lock lk{applet->lock};
+
+                  if (!applet->process->IsTerminated()) {
+          '@
+          $text = Swap-Text $text @'
+                      if (unwind && this->RestartAppletProcessLocked(applet.get())) {
+          '@ @'
+                      if (unwind && this->RestartAppletProcessLocked(applet)) {
+          '@
+          $text = Swap-Text $text @'
+          bool WindowSystem::RestartAppletProcessLocked(Applet* applet) {
+          '@ @'
+          bool WindowSystem::RestartAppletProcessLocked(const std::shared_ptr<Applet>& applet) {
+          '@
+          $text = Swap-Text $text @'
+              m_event_observer->TrackAppletProcess(*applet);
+              return true;
+          '@ @'
+              m_event_observer->TrackAppletProcess(applet);
+              return true;
+          '@
+          Save-Source $path $text
+          'fourth review round system edits applied'
+          git diff --stat | Select-Object -Last 1
+
+      - name: Apply the graphics fixes of the fourth review round
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+          # T5-1: both cards of the laptop give their pipelines the same key, so each builds at the start what the other recorded.
+          $path = 'video_core/vulkan_common/vulkan_device.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              if (u32(Settings::values.dyna_state.GetValue()) == 0) {
+                  LOG_INFO(Render_Vulkan, "Extended Dynamic State disabled by user setting, clearing all EDS features");
+          '@ @'
+              // Logic op stays in the pipeline key on both Windows drivers of a laptop with an external AMD
+              // card. Intel's offers it as dynamic state and AMD's does not, and that one bit kept each card
+              // from building the pipelines recorded on the other (PipelineCache::KeyFitsDevice).
+              if (driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS ||
+                  driver_id == VK_DRIVER_ID_AMD_PROPRIETARY) {
+                  features.extended_dynamic_state2.extendedDynamicState2LogicOp = VK_FALSE;
+              }
+
+              if (u32(Settings::values.dyna_state.GetValue()) == 0) {
+                  LOG_INFO(Render_Vulkan, "Extended Dynamic State disabled by user setting, clearing all EDS features");
+          '@
+          # T5-2: the cache of the emulator's own pipelines is one file per card. A driver ignores the data of another vendor.
+          $text = Swap-Text $text @'
+          std::filesystem::path StaticPipelineCacheFilename() {
+          '@ @'
+          std::filesystem::path StaticPipelineCacheFilename(u32 vendor_id) {
+          '@
+          $text = Swap-Text $text @'
+              return shader_dir / "vulkan_static_pipelines.bin";
+          '@ @'
+              // One file per card: a driver ignores another vendor's data, and the exit writes over it.
+              constexpr u32 AmdVendorId = 0x1002;
+              return shader_dir / (vendor_id == AmdVendorId ? "vulkan_static_pipelines.amd.bin"
+                                                            : "vulkan_static_pipelines.bin");
+          '@
+          $text = Swap-Text $text @'
+              const auto filename = StaticPipelineCacheFilename();
+          '@ @'
+              const auto filename = StaticPipelineCacheFilename(properties.properties.vendorID);
+          '@ 2
+          Save-Source $path $text
+
+          # T3-1: the GPU back thread spins about 0.12 ms, not 1 ms, before each sleep. EDEN_NX2_QUIET_SPINS=32768 is the old way.
+          $path = 'video_core/gpu_split.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              u64 idle_since = 0;
+              while (!stop_token.stop_requested()) {
+          '@ @'
+              u64 idle_since = 0;
+              // EDEN_NX2_QUIET_SPINS: pauses between going quiet and the sleep, about 30 ns each. 32768 ran
+              // to the end before nearly every sleep: a tenth of a core in Switch 2 games.
+              static const u32 quiet_spins = [] {
+                  const char* const value = std::getenv("EDEN_NX2_QUIET_SPINS");
+                  return value != nullptr ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : u32{4096};
+              }();
+              while (!stop_token.stop_requested()) {
+          '@
+          $text = Swap-Text $text @'
+                              for (u32 post_spins = 0; post_spins < 32768 && available == read_position;
+          '@ @'
+                              for (u32 post_spins = 0; post_spins < quiet_spins && available == read_position;
+          '@
+          Save-Source $path $text
+
+          # T3-6: the last millisecond of a frame's wait rests the core in short slices, where it only called yield before.
+          $path = 'video_core/renderer_vulkan/frame_pacer.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <chrono>
+          #include <optional>
+
+          #include "common/common_types.h"
+
+          namespace Vulkan {
+          '@ @'
+          #include <algorithm>
+          #include <atomic>
+          #include <chrono>
+          #include <optional>
+          #include <thread>
+
+          #include "common/common_types.h"
+          #include "common/thread.h"
+
+          namespace Vulkan {
+
+          /// The last stretch of a wait that must end on time. The core rests in the CPU's own timed wait
+          /// (yield where it has none), in slices, so that a thread that waits for a core gets this one.
+          inline void WaitOutDeadline(std::chrono::steady_clock::time_point deadline) {
+              static std::atomic<bool> never{false};
+              for (auto now = std::chrono::steady_clock::now(); now < deadline;
+                   now = std::chrono::steady_clock::now()) {
+                  std::this_thread::yield();
+                  static_cast<void>(Common::WaitForFlag(
+                      never, (std::min)(deadline, now + std::chrono::microseconds{50})));
+              }
+          }
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/renderer_vulkan/vk_present_manager.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          // Sleeps short of the deadline and yields through the last millisecond: for the start of the
+          '@ @'
+          // Sleeps short of the deadline and waits out the last millisecond: for the start of the
+          '@
+          $text = Swap-Text $text @'
+              while (std::chrono::steady_clock::now() < deadline) {
+                  std::this_thread::yield();
+              }
+          '@ @'
+              WaitOutDeadline(deadline);
+          '@
+          Save-Source $path $text
+
+          # T3-2: a wait for idle that ends a render pass records one full barrier, not two in a row.
+          $path = 'video_core/renderer_vulkan/vk_scheduler.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                          while (std::chrono::steady_clock::now() < target_time) {
+                              std::this_thread::yield();
+                          }
+          '@ @'
+                          WaitOutDeadline(target_time);
+          '@
+          $text = Swap-Text $text @'
+              void RequestOutsideRenderPassOperationContext(
+                  std::source_location location = std::source_location::current());
+          '@ @'
+              void RequestOutsideRenderPassOperationContext(
+                  std::source_location location = std::source_location::current());
+
+              /// The same, for a caller that records a full memory barrier next. Returns true when a pass
+              /// ended without a barrier of its own: the caller's must then have the attachment and transform
+              /// feedback stages in its source.
+              [[nodiscard]] bool EndRenderPassForFullBarrier(
+                  std::source_location location = std::source_location::current());
+          '@
+          $text = Swap-Text $text @'
+              void EndRenderPass();
+          '@ @'
+              /// barrier_follows: the caller records a barrier that also stands for the pass end's.
+              void EndRenderPass(bool barrier_follows = false);
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/renderer_vulkan/vk_scheduler.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          bool Scheduler::UpdateGraphicsPipeline(GraphicsPipeline* pipeline) {
+          '@ @'
+          bool Scheduler::EndRenderPassForFullBarrier(std::source_location location) {
+              JoinRecorders();
+              if (!state.renderpass) {
+                  // A deferred clear may still open and close a pass here, with its own barrier.
+                  EndRenderPass();
+                  return false;
+              }
+              CountRenderPassEnd(location.file_name(), location.line());
+              EndRenderPass(true);
+              return true;
+          }
+
+          bool Scheduler::UpdateGraphicsPipeline(GraphicsPipeline* pipeline) {
+          '@
+          $text = Swap-Text $text @'
+          void Scheduler::EndRenderPass()
+              {
+          '@ @'
+          void Scheduler::EndRenderPass(bool barrier_follows)
+              {
+          '@
+          $text = Swap-Text $text @'
+                  Record([this, render_area = state.render_area, num_images = num_renderpass_images,
+          '@ @'
+                  Record([this, barrier_follows, render_area = state.render_area,
+                                 num_images = num_renderpass_images,
+          '@
+          $text = Swap-Text $text @'
+                      cmdbuf.EndRenderPass();
+                      cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+          '@ @'
+                      cmdbuf.EndRenderPass();
+                      if (barrier_follows) {
+                          return;
+                      }
+                      cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/renderer_vulkan/vk_rasterizer.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                                 : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+              scheduler.RequestOutsideRenderPassOperationContext();
+              scheduler.Record([flags, dst_stage](vk::CommandBuffer cmdbuf) {
+          '@ @'
+                                 : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+              // EDEN_NX2_WFI_ONE_BARRIER=0: the pass end records its own barriers too, as before.
+              static const bool one_barrier = [] {
+                  const char* const value = std::getenv("EDEN_NX2_WFI_ONE_BARRIER");
+                  return value == nullptr || *value != '0';
+              }();
+              if (!one_barrier) {
+                  scheduler.RequestOutsideRenderPassOperationContext();
+              } else if (scheduler.EndRenderPassForFullBarrier()) {
+                  // The barrier below also stands for the ones the pass end leaves out.
+                  flags |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+              }
+              scheduler.Record([flags, dst_stage](vk::CommandBuffer cmdbuf) {
+          '@
+
+          # T11-4: the guard against draws with garbage counts looks at the number of instances too.
+          $text = Swap-Text $text @'
+              if (first + count > (u64{1} << 24)) {
+                  return lend(Reason::Diagnostics);
+              }
+          '@ @'
+              if (first + count > (u64{1} << 24) ||
+                  count * u64{(std::max)(instance_count, 1U)} > (u64{1} << 30)) {
+                  // Garbage: Draw skips it.
+                  return lend(Reason::Diagnostics);
+              }
+          '@
+          $text = Swap-Text $text @'
+                  constexpr u64 MaxVertices = u64{1} << 24;
+                  if (first + count > MaxVertices) {
+                      static std::atomic<u32> skipped{};
+                      if (skipped.fetch_add(1, std::memory_order_relaxed) < 16) {
+                          LOG_WARNING(HW_GPU, "Draw skipped: {} {} from {} (vertex/index count past {})",
+                                      count, is_indexed ? "indices" : "vertices", first, MaxVertices);
+                      }
+                      return;
+                  }
+          '@ @'
+                  constexpr u64 MaxVertices = u64{1} << 24;
+                  // The instance count comes from the same memory. A billion vertices in one draw take the
+                  // GPU longer than the two seconds Windows gives it.
+                  constexpr u64 MaxTotalVertices = u64{1} << 30;
+                  const u64 total = count * u64{(std::max)(instance_count, 1U)};
+                  if (first + count > MaxVertices || total > MaxTotalVertices) {
+                      static std::atomic<u32> skipped{};
+                      if (skipped.fetch_add(1, std::memory_order_relaxed) < 16) {
+                          LOG_WARNING(HW_GPU,
+                                      "Draw skipped: {} {} from {}, {} instances (count past {}, or {} in all)",
+                                      count, is_indexed ? "indices" : "vertices", first, instance_count,
+                                      MaxVertices, MaxTotalVertices);
+                      }
+                      return;
+                  }
+          '@
+
+          # Official #4045: a submission in the middle of a posted draw binds the draw's buffers again, and the draw's stamp is
+          # mapped once the draw is recorded.
+          $text = Swap-Text $text @'
+              SCOPE_EXIT {
+                  if (draw.half.inline_ring_end != 0) {
+                      buffer_cache_runtime.ReleaseRenderInline(draw.half.inline_ring_end);
+                  }
+                  state_tracker.SwapFlags(flags);
+                  query_cache.SwapMaxwell3D(query_engine);
+          '@ @'
+              SCOPE_EXIT {
+                  buffer_cache_runtime.Arena().MapCollected(draw.half.stamp);
+                  if (draw.half.inline_ring_end != 0) {
+                      buffer_cache_runtime.ReleaseRenderInline(draw.half.inline_ring_end);
+                  }
+                  state_tracker.SwapFlags(flags);
+                  query_cache.SwapMaxwell3D(query_engine);
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/renderer_vulkan/vk_buffer_arena.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              /// GPURender: plays what the back collected for a draw, stamped `stamp`.
+              /// When `ensure_vertex_mask` is non-zero, any enabled vertex buffer binding not yet bound in
+              /// the current Vulkan command buffer epoch is rebound from GPURender's shadow cache.
+              void PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp,
+                                 u32 ensure_vertex_mask = 0);
+          '@ @'
+              /// GPURender: plays what the back collected, stamped `stamp`.
+              void PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp);
+              /// GPURender: the work stamped `stamp` goes in the present tick. For a draw this comes after
+              /// the draw itself: a submission while it is set up moves the draw to a later tick, and with
+              /// the earlier one the back would reuse too early what the draw reads.
+              void MapCollected(u64 stamp);
+              /// GPURender: plays what the back collected for a draw. MapCollected follows after the draw.
+              /// When `ensure_vertex_mask` is non-zero, any enabled vertex buffer binding not yet bound in
+              /// the current Vulkan command buffer epoch is rebound from GPURender's shadow cache.
+              void PlayDrawCommands(const VideoCommon::CommandArena& commands, u32 ensure_vertex_mask);
+              /// GPURender: there was a submission after PlayDrawCommands. Binds the index and vertex buffers
+              /// of the draw in the new command buffer.
+              void BindDrawBuffersAgain(const VideoCommon::CommandArena& commands, u32 ensure_vertex_mask);
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/renderer_vulkan/vk_buffer_arena.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp,
+                                          u32 ensure_vertex_mask) {
+              clock.Map(stamp, scheduler.CurrentTick());
+              std::optional<VertexReads> deferred_reads;
+          '@ @'
+          void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp) {
+              MapCollected(stamp);
+              if (!commands.Empty()) {
+                  PlayRecords(commands);
+              }
+          }
+
+          void BufferArena::MapCollected(u64 stamp) {
+              clock.Map(stamp, scheduler.CurrentTick());
+          }
+
+          void BufferArena::PlayDrawCommands(const VideoCommon::CommandArena& commands,
+                                             u32 ensure_vertex_mask) {
+              std::optional<VertexReads> deferred_reads;
+          '@
+          $text = Swap-Text $text @'
+          void BufferArena::RebindVerticesIfNewCommandBuffer(u32 enabled_mask) {
+          '@ @'
+          void BufferArena::BindDrawBuffersAgain(const VideoCommon::CommandArena& commands,
+                                                 u32 ensure_vertex_mask) {
+              commands.ForEach([this](u16 kind, const u8* record) {
+                  if (static_cast<Op>(kind) == Op::BindIndex) {
+                      Exec(VideoCommon::CommandArena::Body<BindIndexBody>(record), {});
+                  }
+              });
+              RebindVerticesIfNewCommandBuffer(ensure_vertex_mask);
+          }
+
+          void BufferArena::RebindVerticesIfNewCommandBuffer(u32 enabled_mask) {
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/renderer_vulkan/vk_graphics_pipeline.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              u64 uniform_resolve_tick{};
+              const auto resolve_deferred_uniforms = [&] {
+                  if (!half.stream_uniforms.empty()) {
+                      uniform_resolve_tick = scheduler.CurrentTick();
+          '@ @'
+              u64 resolve_tick{};
+              const auto resolve_deferred_uniforms = [&] {
+                  resolve_tick = scheduler.CurrentTick();
+                  if (!half.stream_uniforms.empty()) {
+          '@
+          $text = Swap-Text $text @'
+                  buffer_cache.runtime.Arena().PlayCollected(half.commands, half.stamp,
+                                                             half.ensure_vertex_mask);
+          '@ @'
+                  buffer_cache.runtime.Arena().PlayDrawCommands(half.commands, half.ensure_vertex_mask);
+          '@ 2
+          $text = Swap-Text $text @'
+              if (!half.stream_uniforms.empty() && scheduler.CurrentTick() != uniform_resolve_tick)
+                  [[unlikely]] {
+                  buffer_cache.runtime.ExtendRenderUniformsTick(uniform_resolve_tick);
+              }
+          '@ @'
+              if (scheduler.CurrentTick() != resolve_tick) [[unlikely]] {
+                  // Something above submitted: the draw goes in a new command buffer, with nothing bound.
+                  buffer_cache.runtime.ExtendRenderUniformsTick(resolve_tick);
+                  buffer_cache.runtime.Arena().BindDrawBuffersAgain(half.commands, half.ensure_vertex_mask);
+              }
+          '@
+          Save-Source $path $text
+
+          # Official #4152: every posted draw marks the buffers it reads as used, also those it keeps bound from an earlier draw,
+          # so no upload goes ahead of it. EDEN_NX2_MARK_KEPT=0 is the old way. Without draw stamps (AMD, Switch 1) nothing changes.
+          $path = 'video_core/renderer_vulkan/vk_buffer_cache.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              u64 CurrentTick() const noexcept {
+                  return master_semaphore.CurrentTick();
+              }
+
+              bool IsFree(u64 tick);
+          '@ @'
+              u64 CurrentTick() const noexcept {
+                  return master_semaphore.CurrentTick();
+              }
+
+              /// Whether each draw the back posts to GPURender has a stamp of its own. CurrentTick is where
+              /// GPURender is, so two posted draws can see the same tick and go in different submissions.
+              [[nodiscard]] bool StampsDraws() const noexcept {
+                  return arena.Clock() != nullptr;
+              }
+
+              /// What Buffer::MarkUsage marks a range with now.
+              [[nodiscard]] u64 UsageStamp() const noexcept {
+                  return arena.Now();
+              }
+
+              bool IsFree(u64 tick);
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/buffer_cache/buffer_cache_base.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              std::array<BindMemo, NUM_STORAGE_BUFFERS> compute_storage_bind_memo{};
+          '@ @'
+              std::array<BindMemo, NUM_STORAGE_BUFFERS> compute_storage_bind_memo{};
+              /// Whether a draw marks the buffers it keeps bound from an earlier one as used, under its own
+              /// stamp. EDEN_NX2_MARK_KEPT=0 turns it off, for a comparison.
+              [[nodiscard]] bool MarksKeptBuffers() const noexcept {
+                  if constexpr (requires { runtime.StampsDraws(); }) {
+                      static const bool wanted = [] {
+                          const char* const value = std::getenv("EDEN_NX2_MARK_KEPT");
+                          return value == nullptr || *value != '0';
+                      }();
+                      return wanted && runtime.StampsDraws();
+                  } else {
+                      return false;
+                  }
+              }
+              /// What a usage mark made now answers for: the memos above skip MarkUsage only under it.
+              [[nodiscard]] u64 UsageStamp() const noexcept {
+                  if constexpr (IS_OPENGL) {
+                      return 0;
+                  } else {
+                      if constexpr (requires { runtime.UsageStamp(); }) {
+                          if (MarksKeptBuffers()) {
+                              return runtime.UsageStamp();
+                          }
+                      }
+                      return runtime.CurrentTick();
+                  }
+              }
+          '@
+          $text = Swap-Text $text @'
+                          .tick = runtime.CurrentTick(),
+                          .may_be_gpu_written = may_gpu,
+          '@ @'
+                          .tick = UsageStamp(),
+                          .may_be_gpu_written = may_gpu,
+          '@
+          # Official #4145, its list: buffers to cut at the next full frame tick.
+          $text = Swap-Text $text @'
+              std::vector<BufferId> frame_created_buffers;
+          '@ @'
+              std::vector<BufferId> frame_created_buffers;
+              /// Large buffers to cut at the next full TickFrame, by address: a join in between gives the
+              /// memory a new buffer id.
+              std::vector<DAddr> deferred_cuts;
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/buffer_cache/buffer_cache.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                      const u64 tick = runtime.CurrentTick();
+                      if (index_usage_memo.buffer_id != buffer_id || index_usage_memo.offset != offset ||
+          '@ @'
+                      const u64 tick = UsageStamp();
+                      if (index_usage_memo.buffer_id != buffer_id || index_usage_memo.offset != offset ||
+          '@
+          $text = Swap-Text $text @'
+                          index_usage_memo = {buffer_id, offset, size, buffer_deletions, runtime.CurrentTick()};
+          '@ @'
+                          index_usage_memo = {buffer_id, offset, size, buffer_deletions, tick};
+          '@
+          $text = Swap-Text $text @'
+                  if ((dirty_vb_mask & enabled_mask) == 0 && !Nx2HasOwed() &&
+                      vertex_bind_fast_check.valid &&
+          '@ @'
+                  // A draw reads the buffers it keeps bound from an earlier one too.
+                  const auto mark_kept = [this](u32 mask) {
+                      if (!MarksKeptBuffers()) {
+                          return;
+                      }
+                      for (; mask != 0; mask &= mask - 1) {
+                          const Binding& kept = VertexBufferSlot(static_cast<u32>(std::countr_zero(mask)));
+                          Buffer& kept_buffer = slot_buffers[kept.buffer_id];
+                          kept_buffer.MarkUsage(kept_buffer.Offset(kept.device_addr), kept.size);
+                      }
+                  };
+                  if ((dirty_vb_mask & enabled_mask) == 0 && !Nx2HasOwed() &&
+                      vertex_bind_fast_check.valid &&
+          '@
+          $text = Swap-Text $text @'
+                      if (vertex_bind_fast_check.tracked_write_serial == tracked_write_serial) [[likely]] {
+                          return;
+                      }
+          '@ @'
+                      if (vertex_bind_fast_check.tracked_write_serial == tracked_write_serial) [[likely]] {
+                          mark_kept(enabled_mask);
+                          return;
+                      }
+          '@
+          $text = Swap-Text $text @'
+                          vertex_bind_fast_check.tracked_write_serial = tracked_write_serial;
+                          return;
+          '@ @'
+                          vertex_bind_fast_check.tracked_write_serial = tracked_write_serial;
+                          mark_kept(enabled_mask);
+                          return;
+          '@
+          $text = Swap-Text $text @'
+                  HostBindings<Buffer> bindings{};
+                  u32 last_index = (std::numeric_limits<u32>::max)();
+          '@ @'
+                  HostBindings<Buffer> bindings{};
+                  u32 kept_mask = 0;
+                  u32 last_index = (std::numeric_limits<u32>::max)();
+          '@
+          $text = Swap-Text $text @'
+                      if (!flags[Dirty::VertexBuffer0 + index]) {
+                          flush_bindings();
+                          continue;
+                      }
+          '@ @'
+                      if (!flags[Dirty::VertexBuffer0 + index]) {
+                          kept_mask |= 1u << index;
+                          flush_bindings();
+                          continue;
+                      }
+          '@
+          $text = Swap-Text $text @'
+                  flush_bindings();
+                  vertex_bind_fast_check = {
+          '@ @'
+                  flush_bindings();
+                  // After the uploads above, which need not stay in order behind this draw's own reads.
+                  mark_kept(kept_mask);
+                  vertex_bind_fast_check = {
+          '@
+          $text = Swap-Text $text @'
+                  const u64 cur_tick = runtime.CurrentTick();
+                  if (!bind_memo_hit || !bind_memo->usage_marked || bind_memo->tick != cur_tick) {
+          '@ @'
+                  const u64 cur_tick = UsageStamp();
+                  if (!bind_memo_hit || !bind_memo->usage_marked || bind_memo->tick != cur_tick) {
+          '@
+          $text = Swap-Text $text @'
+                          const u64 cur_tick = runtime.CurrentTick();
+                          if (!bind_memo->usage_marked || bind_memo->tick != cur_tick) {
+          '@ @'
+                          const u64 cur_tick = UsageStamp();
+                          if (!bind_memo->usage_marked || bind_memo->tick != cur_tick) {
+          '@ 3
+
+          # Official #4105: bytes of an early read download that has landed are taken out of the later ones, which would put the
+          # GPU's older bytes over what the CPU writes there from then on.
+          $text = Swap-Text $text @'
+                              later.write_ranges.ForEach([&](DAddr start, DAddr end) {
+                                  earlier.write_ranges.Subtract(start, end - start);
+                              });
+          '@ @'
+                              later.write_ranges.ForEach([&](DAddr start, DAddr end) {
+                                  earlier.write_ranges.Subtract(start, end - start);
+                                  // The later one marks them clean when it lands.
+                                  if (earlier.speculative_clean_ranges) {
+                                      earlier.speculative_clean_ranges->Subtract(start, end - start);
+                                  }
+                              });
+          '@
+          $text = Swap-Text $text @'
+                      read_downloads.pop_front();
+                      VideoCore::g_read_downloads.fetch_sub(1, std::memory_order_release);
+                  }
+              }
+          }
+          '@ @'
+                      const auto landed_speculative = std::move(download.speculative_clean_ranges);
+                      read_downloads.pop_front(); // `download` is gone from here on
+                      VideoCore::g_read_downloads.fetch_sub(1, std::memory_order_release);
+                      // A later download can bring the same bytes again. The CPU's writes to bytes that are
+                      // no longer GPU-modified are not collected, so its copy would land over them.
+                      if (landed_speculative && !read_downloads.empty()) {
+                          landed_speculative->ForEach([&](DAddr start, DAddr end) {
+                              ClearReplacedDownload(start, end - start);
+                          });
+                      }
+                  }
+              }
+          }
+          '@
+
+          # Official #4145: a large buffer that the GPU wrote is joined at once and cut at the next full frame tick. The back
+          # cannot download it, because the copy into it can still sit in the back's own unfinished packet.
+          $text = Swap-Text $text @'
+              runtime.TickFrame(slot_buffers);
+              frame_created_buffers.clear();
+          '@ @'
+              runtime.TickFrame(slot_buffers);
+              for (const DAddr addr : deferred_cuts) {
+                  if (const BufferId id = page_table[addr >> CACHING_PAGEBITS]) {
+                      DownloadBufferMemory(slot_buffers[id]);
+                      DeleteBuffer(id);
+                  }
+              }
+              deferred_cuts.clear();
+              frame_created_buffers.clear();
+          '@
+          $text = Swap-Text $text @'
+              return buffer_bytes >= 1_GiB || (frame_tick % 600 == 0);
+          '@ @'
+              return !deferred_cuts.empty() || buffer_bytes >= 1_GiB || (frame_tick % 600 == 0);
+          '@
+          $text = Swap-Text $text @'
+                      if (shared_end <= shared_begin + CACHING_PAGESIZE) {
+                          overlap.Pick();
+                          cut_ids.push_back(overlap_id);
+                          continue;
+                      }
+          '@ @'
+                      if (shared_end <= shared_begin + CACHING_PAGESIZE) {
+                          if (!VideoCommon::GpuSplit::LendsToRender() ||
+                              !IsRegionGpuModified(overlap_device_addr, overlap.SizeBytes())) {
+                              overlap.Pick();
+                              cut_ids.push_back(overlap_id);
+                              continue;
+                          }
+                          // Joined on the GPU now. GPURender downloads and cuts the result at TickFrame.
+                          deferred_cuts.push_back(overlap_device_addr);
+                      }
+          '@
+          Save-Source $path $text
+
+          # T11-2: every ASTC array decodes and encodes at most 32 MiB in one submission, not only the rescaled ones.
+          $path = 'video_core/renderer_vulkan/vk_texture_cache.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              if (decode_layer_bytes * layers > MaxDecodeBytes && info.layer_stride != 0) {
+                  // Each batch is a submission of its own (TranscodeAstcBatches): small for these arrays.
+                  const u64 batch_bytes = rescaled ? u64{32} << 20 : MaxDecodeBytes;
+                  batch = static_cast<u32>(std::clamp<u64>(batch_bytes / decode_layer_bytes, 1, layers));
+              }
+          '@ @'
+              // Each batch is a submission of its own (TranscodeAstcBatches): small enough that a card with
+              // full memory still ends it well inside the two seconds Windows gives a submission.
+              constexpr u64 MaxSubmitBytes = u64{32} << 20;
+              if (layers > 1 && decode_layer_bytes * layers > MaxSubmitBytes && info.layer_stride != 0) {
+                  batch = static_cast<u32>(std::clamp<u64>(MaxSubmitBytes / decode_layer_bytes, 1, layers));
+              }
+          '@
+          $text = Swap-Text $text @'
+              // A decode of more than 128 MiB goes a batch of layers at a time through a smaller image:
+          '@ @'
+              // An array of more than 32 MiB goes a batch of layers at a time through a smaller image (it
+              // was 128 MiB, which is still the most that one layer's spare levels may take):
+          '@
+
+          # Official #2563: a copy right after a blit or resolve waits for it. The access mask had the transfer, the stage did not.
+          $text = Swap-Text $text @'
+                          MakeImageBlit(dst_region, src_region, dst_layers, src_layers), vk_filter);
+                  }
+                  cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
+                                 0, write_barrier);
+          '@ @'
+                          MakeImageBlit(dst_region, src_region, dst_layers, src_layers), vk_filter);
+                  }
+                  cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, write_barrier);
+          '@
+          Save-Source $path $text
+
+          # Official #4004: a draw with indices from the command stream starts at its first one, and the draw after it is not
+          # taken for another of its kind.
+          $path = 'video_core/engines/draw_manager.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  draw_state.index_buffer.count = u32(draw_state.inline_index_draw_indexes.size() / 4);
+          '@ @'
+                  // The register's first index belongs to the index buffer in memory.
+                  draw_state.index_buffer.first = 0;
+                  draw_state.index_buffer.count = u32(draw_state.inline_index_draw_indexes.size() / 4);
+          '@
+          $text = Swap-Text $text @'
+                  ProcessDraw(maxwell3d, true, instance_count);
+                  draw_state.inline_index_draw_indexes.clear();
+                  break;
+          '@ @'
+                  ProcessDraw(maxwell3d, true, instance_count);
+                  draw_state.inline_index_draw_indexes.clear();
+                  // The next draw.begin may keep the mode, and a count written before this draw is used up.
+                  draw_state.draw_mode = DrawMode::General;
+                  draw_state.draw_indexed = false;
+                  break;
+          '@
+          Save-Source $path $text
+
+          # Official #4168: the bits for the absolute value and the sign of F2I were swapped (Switch 1 shaders).
+          $path = 'shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              BitField<45, 1, u64> abs;
+              BitField<47, 1, u64> cc;
+              BitField<49, 1, u64> neg;
+          '@ @'
+              BitField<45, 1, u64> neg;
+              BitField<47, 1, u64> cc;
+              BitField<49, 1, u64> abs;
+          '@
+          Save-Source $path $text
+          'fourth review round graphics edits applied'
+          git diff --stat | Select-Object -Last 1
+
+      - name: Keep the place of the library window
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+          # The place a maximized window returns to is saved as it is, without the frame Qt believes it has.
+          $path = 'lichii/main_window.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              void RestoreUIState();
+          '@ @'
+              void RestoreUIState();
+              /// saveGeometry(), with the place a maximized window returns to as Windows has it.
+              QByteArray SaveWindowPlace();
+              /// Remembers which place Windows has for the one that was just restored.
+              void NoteRestoredPlace();
+          '@
+          $text = Swap-Text $text @'
+              Spotlight::WindowsWindowFrame window_frame;
+          '@ @'
+              Spotlight::WindowsWindowFrame window_frame;
+              /// The place a maximized window returns to: as saved, and as Windows has it for that.
+              QRect restored_place;
+              QRect restored_native_place;
+          '@
+          $text = Swap-Text $text @'
+          #include <QPointer>
+          '@ @'
+          #include <QByteArray>
+          #include <QPointer>
+          #include <QRect>
+          '@
+          Save-Source $path $text
+
+          $path = 'lichii/main_window.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <QtConcurrentRun>
+          '@ @'
+          #include <QtConcurrentRun>
+          #include <QtEndian>
+          '@
+          $text = Swap-Text $text @'
+          void MainWindow::RestoreUIState() {
+              setWindowFlag(Qt::FramelessWindowHint, Spotlight::QtFramelessMainWindow());
+          '@ @'
+          #ifdef Q_OS_WIN
+          // saveGeometry() keeps the place a maximized window returns to at byte 24, as four big-endian
+          // numbers (left, top, right, bottom), and the mark of a maximized window at byte 44.
+          static constexpr qsizetype SavedPlaceOffset = 24;
+          static constexpr qsizetype SavedMaximizedOffset = 44;
+
+          // That place, or an invalid one when the window was not maximized.
+          static QRect PlaceOfMaximized(const QByteArray& geometry) {
+              if (geometry.size() <= SavedMaximizedOffset || geometry.at(SavedMaximizedOffset) == 0) {
+                  return {};
+              }
+              const char* at = geometry.constData() + SavedPlaceOffset;
+              return QRect(QPoint(qFromBigEndian<qint32>(at), qFromBigEndian<qint32>(at + 4)),
+                           QPoint(qFromBigEndian<qint32>(at + 8), qFromBigEndian<qint32>(at + 12)));
+          }
+
+          static void SetPlaceOfMaximized(QByteArray& geometry, const QRect& place) {
+              char* at = geometry.data() + SavedPlaceOffset;
+              qToBigEndian<qint32>(place.left(), at);
+              qToBigEndian<qint32>(place.top(), at + 4);
+              qToBigEndian<qint32>(place.right(), at + 8);
+              qToBigEndian<qint32>(place.bottom(), at + 12);
+          }
+
+          static QRect NativePlace(const QWidget& window) {
+              WINDOWPLACEMENT placement{};
+              placement.length = sizeof(placement);
+              const auto hwnd = reinterpret_cast<HWND>(window.winId());
+              if (!GetWindowPlacement(hwnd, &placement)) {
+                  return {};
+              }
+              const RECT& place = placement.rcNormalPosition;
+              return QRect(QPoint(place.left, place.top),
+                           QSize(place.right - place.left, place.bottom - place.top));
+          }
+          #endif
+
+          QByteArray MainWindow::SaveWindowPlace() {
+              QByteArray geometry = saveGeometry();
+          #ifdef Q_OS_WIN
+              // The window has no caption, but Qt still takes the frame of one off this place. Saved like
+              // that, it got smaller at every start, until the window could not be maximized any more.
+              const QRect place = PlaceOfMaximized(geometry);
+              const QRect native = place.isValid() ? NativePlace(*this) : QRect{};
+              if (!native.isValid()) {
+                  return geometry;
+              }
+              if (restored_place.isValid() && native == restored_native_place) {
+                  SetPlaceOfMaximized(geometry, restored_place);
+                  return geometry;
+              }
+              const qreal ratio = devicePixelRatioF();
+              const QSize size(qRound(native.width() / ratio), qRound(native.height() / ratio));
+              const QSize frame = size - place.size();
+              // More than a frame: the place belongs to a screen with another scale.
+              if (frame.width() >= 0 && frame.width() <= 64 && frame.height() >= 0 && frame.height() <= 64) {
+                  const QPoint corner(frame.width() / 2, (frame.height() + 1) / 2);
+                  SetPlaceOfMaximized(geometry, QRect(place.topLeft() - corner, size));
+              }
+          #endif
+              return geometry;
+          }
+
+          void MainWindow::NoteRestoredPlace() {
+          #ifdef Q_OS_WIN
+              // Qt leaves the window alone when the saved place was on a screen of another size.
+              restored_place = isMaximized() ? PlaceOfMaximized(UISettings::values.geometry) : QRect{};
+              restored_native_place = restored_place.isValid() ? NativePlace(*this) : QRect{};
+          #endif
+          }
+
+          void MainWindow::RestoreUIState() {
+              setWindowFlag(Qt::FramelessWindowHint, Spotlight::QtFramelessMainWindow());
+          #ifdef Q_OS_WIN
+              // A place that earlier builds let shrink below what the window can be gets a usable size.
+              if (QRect place = PlaceOfMaximized(UISettings::values.geometry); place.isValid()) {
+                  const QSize least = minimumSizeHint().expandedTo(QSize(1000, 600));
+                  if (place.width() < least.width() || place.height() < least.height()) {
+                      const QScreen* screen = QGuiApplication::screenAt(place.topLeft());
+                      if (!screen) {
+                          screen = QGuiApplication::primaryScreen();
+                      }
+                      place.setSize(place.size().expandedTo(least));
+                      if (screen) {
+                          place.moveCenter(screen->availableGeometry().center());
+                      }
+                      SetPlaceOfMaximized(UISettings::values.geometry, place);
+                  }
+              }
+          #endif
+          '@
+          $text = Swap-Text $text @'
+              UpdateWindowTitle();
+
+              show();
+
+          '@ @'
+              UpdateWindowTitle();
+
+              show();
+              NoteRestoredPlace();
+
+          '@
+          $text = Swap-Text $text @'
+                  UISettings::values.geometry = saveGeometry();
+          '@ @'
+                  UISettings::values.geometry = SaveWindowPlace();
+          '@ 2
+          $text = Swap-Text $text @'
+                      restoreGeometry(UISettings::values.geometry);
+                      raise();
+                      show();
+                  }
+          '@ @'
+                      restoreGeometry(UISettings::values.geometry);
+                      raise();
+                      show();
+                  }
+                  NoteRestoredPlace();
+          '@
+          # The menu's check mark says how games start, not what the window is now: with it on, the place was never saved.
+          $text = Swap-Text $text @'
+              if (!ui->action_Fullscreen->isChecked()) {
+                  UISettings::values.geometry = SaveWindowPlace();
+          '@ @'
+              // A full screen game's window has no place to keep; ShowFullscreen saved the one before.
+              if (!ingame_fullscreen) {
+                  UISettings::values.geometry = SaveWindowPlace();
+          '@
+          Save-Source $path $text
+          'window place edits applied'
           git diff --stat | Select-Object -Last 1
 
       - name: Exclude build directories from Windows Defender
