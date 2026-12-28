@@ -20,6 +20,7 @@ name: nnk-build
 # slowly (a GPU in a USB4 dock), the library search finds Korean and numbers, two hide-game fixes.
 # v6g: v6f, and states also keep the events and the video channels of the driver service (NieR:Automata).
 # v6h: v6g, with the fixes of the code review of 2026-12-28 (graphics and system, see the two last edit steps).
+# v6k: v6j with the fixes of the fifth and sixth review rounds (the last edit steps).
 # v6j: v6i with the fixes of the fourth review round and a library window that keeps its place (the three last edit steps).
 # v6i: v6h, with its two faster read paths off unless a switch turns them on (NieR:Automata's intro).
 # It also has the fixes of the second and third review rounds and three shader fixes (the three last edit steps).
@@ -45,7 +46,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v6j
+          - variant: v6k
             later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
@@ -6594,6 +6595,362 @@ jobs:
           '@
           Save-Source $path $text
           'window place edits applied'
+          git diff --stat | Select-Object -Last 1
+
+      - name: Apply the fixes of the fifth and sixth review rounds
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+          # Y4-1: after the PC slept with a game running, each looping timer made up every tick it had missed. They go on from now, as after a pause.
+          # Y4-2: the end time of a pause is stored before the timer thread runs again.
+          $path = 'core/core_timing.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          constexpr s64 MAX_SLICE_LENGTH = 10000;
+          '@ @'
+          constexpr s64 MAX_SLICE_LENGTH = 10000;
+          constexpr s64 HostSleepNs = 2'000'000'000; ///< A looping event this late: the PC slept
+          '@
+          $text = Swap-Text $text @'
+                  const Event& evt = event_queue.top();
+
+                  if (const auto event_type{evt.type.lock()}) {
+          '@ @'
+                  const Event& evt = event_queue.top();
+
+                  // The PC slept (or this thread stood still) with the game running. Go on from now, as
+                  // after a pause, and do not make up each tick that was missed.
+                  if (is_multicore && evt.reschedule_time != 0 && evt.time >= pause_end_time &&
+                      global_timer - evt.time > HostSleepNs) {
+                      LOG_INFO(Core_Timing, "Timers were {} ms behind, going on from now",
+                               (global_timer - evt.time) / 1'000'000);
+                      pause_end_time = global_timer;
+                  }
+
+                  if (const auto event_type{evt.type.lock()}) {
+          '@
+          $text = Swap-Text $text @'
+              paused = is_paused;
+              pause_event.Set();
+
+              if (!is_paused) {
+                  pause_end_time = GetGlobalTimeNs().count();
+              }
+          }
+          '@ @'
+              if (!is_paused) {
+                  // Before the timer thread runs again: its first events are compared with this time.
+                  pause_end_time = GetGlobalTimeNs().count();
+              }
+              paused = is_paused;
+              pause_event.Set();
+          }
+          '@
+          Save-Source $path $text
+
+          # Y4-3: the clock's base belongs to the ticks before the load, so the game's date was that of the save for up to five minutes.
+          $path = 'core/savestate/timers.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  event.time_ns += file_stop_ns - own_stop_ns;
+          '@ @'
+                  event.time_ns += file_stop_ns - own_stop_ns;
+                  // Due at once, this timer takes the clock's base anew from the PC's clock.
+                  if (event.name == "Time::SteadyClockEvent") {
+                      event.time_ns = file_stop_ns;
+                  }
+          '@
+          Save-Source $path $text
+
+          # Y6-1: images with a tile width spacing were written back with another row stride than they are read with (Mario Kart World, state save).
+          $path = 'video_core/texture_cache/util.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  SwizzleTexture(std::span{dst, subresource_size}, src, bytes_per_block, num_tiles.width,
+                                 num_tiles.height, num_tiles.depth, block.height, block.depth, 1,
+                                 info.native_tiling);
+          '@ @'
+                  const u32 stride_alignment =
+                      info.tile_width_spacing > 0
+                          ? StrideAlignment(num_tiles, info.block, level_info.bpp_log2,
+                                            info.tile_width_spacing)
+                          : 1;
+                  SwizzleTexture(std::span{dst, subresource_size}, src, bytes_per_block, num_tiles.width,
+                                 num_tiles.height, num_tiles.depth, block.height, block.depth,
+                                 stride_alignment, info.native_tiling);
+          '@
+          $text = Swap-Text $text @'
+              UNIMPLEMENTED_IF(info.tile_width_spacing > 0);
+
+              const s32 num_layers = info.resources.layers;
+          '@ @'
+              const s32 num_layers = info.resources.layers;
+          '@
+          Save-Source $path $text
+
+          # Z1-1: a register reserved after the branch can move another guest value on one path only.
+          # Z1-2: rcl with a count is slow; adc and shl give the same value.
+          $path = 'dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  const Xbyak::Reg64 from = ctx.reg_alloc.UseScratchGpr(code, args[0]);
+                  code.pxor(result, result);
+
+                  Xbyak::Label negative;
+          '@ @'
+                  const Xbyak::Reg64 from = ctx.reg_alloc.UseScratchGpr(code, args[0]);
+                  // Reserved before the branch: this may emit code that moves another value away.
+                  const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr(code);
+                  code.pxor(result, result);
+
+                  Xbyak::Label negative;
+          '@
+          $text = Swap-Text $text @'
+                  code.L(negative);
+                  const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr(code);
+          '@ @'
+                  code.L(negative);
+          '@
+          $text = Swap-Text $text @'
+              code.rcl(cl, 5);  // cl = ZF:CF:0000
+          '@ @'
+              code.adc(cl, cl);  // cl = ZF:CF (sete leaves CF alone)
+              code.shl(cl, 4);  // cl = ZF:CF:0000
+          '@
+          Save-Source $path $text
+
+          # R2-1: 32-bit games lost flush-to-zero and the rounding mode after each system call.
+          $path = 'dynarmic/src/dynarmic/backend/x64/a32_emit_x64.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], code.ABI_RETURN);
+                  code.SwitchMxcsrOnEntry();
+              }
+          }
+          '@ @'
+                  code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], code.ABI_RETURN);
+              }
+              code.SwitchMxcsrOnEntry();
+          }
+          '@ 2
+          Save-Source $path $text
+
+          # Z2-1: a start from a shortcut stopped the library scan before the updates and add-ons in the game folders were registered.
+          $path = 'qt_common/game_list/worker.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <atomic>
+          #include <deque>
+          '@ @'
+          #include <atomic>
+          #include <chrono>
+          #include <deque>
+          '@
+          $text = Swap-Text $text @'
+              void Stop();
+
+          public:
+          '@ @'
+              void Stop();
+
+              /// Waits until the provider holds the updates and add-ons of the game folders.
+              void WaitForContent(std::chrono::seconds limit) {
+                  content_registered.SleepFor(limit);
+              }
+
+          public:
+          '@
+          $text = Swap-Text $text @'
+              Common::Event processing_completed;
+          '@ @'
+              Common::Event processing_completed;
+              Common::Event content_registered;
+          '@
+          Save-Source $path $text
+          $path = 'qt_common/game_list/worker.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              // A library shown from nothing gets each game's row as soon as it is read. The content
+          '@ @'
+              content_registered.Set();
+
+              // A library shown from nothing gets each game's row as soon as it is read. The content
+          '@
+          Save-Source $path $text
+          $path = 'qt_common/game_list/model.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              bool IsVerifying() const {
+          '@ @'
+              /// Waits, at most 10 s, until the running scan has registered the updates and add-ons.
+              void WaitForContent();
+              bool IsVerifying() const {
+          '@
+          Save-Source $path $text
+          $path = 'qt_common/game_list/model.cpp'
+          $text = Read-Source $path
+          $text = $text.TrimEnd("`n") + @'
+
+
+          void GameListModel::WaitForContent() {
+              if (current_worker) {
+                  current_worker->WaitForContent(std::chrono::seconds{10});
+              }
+          }
+          '@.Replace("`r", '') + "`n"
+          Save-Source $path $text
+          $path = 'lichii/game/game_list.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              bool IsVerifyingVisibleRows() const;
+          '@ @'
+              bool IsVerifyingVisibleRows() const;
+              void WaitForContent();
+          '@
+          Save-Source $path $text
+          $path = 'lichii/game/game_list.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          void GameList::OnPopulate() {
+          '@ @'
+          void GameList::WaitForContent() {
+              item_model->WaitForContent();
+          }
+
+          void GameList::OnPopulate() {
+          '@
+          Save-Source $path $text
+          $path = 'lichii/main_window.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  if (!lp.filepath.empty()) {
+                      BootGame(QString::fromStdString(lp.filepath), ApplicationAppletParameters());
+          '@ @'
+                  if (!lp.filepath.empty()) {
+                      game_list->WaitForContent();
+                      BootGame(QString::fromStdString(lp.filepath), ApplicationAppletParameters());
+          '@
+          Save-Source $path $text
+
+          # Z5-1: the progress window of "Verify Integrity" stayed open and locked the main window. Z5-2: each message box stayed in memory.
+          $path = 'lichii/libqt_common.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <QProgressDialog>
+          '@ @'
+          #include <QPointer>
+          #include <QProgressDialog>
+          '@
+          $text = Swap-Text $text @'
+                                    int maximum, QWidget* parent = nullptr, Qt::WindowFlags f = {});
+
+          '@ @'
+                                    int maximum, QWidget* parent = nullptr, Qt::WindowFlags f = {});
+              ~WidgetsProgressDialog() override {
+                  if (m_dialog) {
+                      m_dialog->hide();
+                      m_dialog->deleteLater();
+                  }
+              }
+
+          '@
+          $text = Swap-Text $text @'
+              QProgressDialog* m_dialog;
+          '@ @'
+              QPointer<QProgressDialog> m_dialog;
+          '@
+          Save-Source $path $text
+          $path = 'lichii/libqt_common.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              QMessageBox* box =
+                  new QMessageBox(success ? QMessageBox::Information : QMessageBox::Icon(int(icon)), title,
+                                  text, QMessageBox::StandardButtons(int(buttons)), (QWidget*)parent);
+              if (success) {
+                  Spotlight::MarkSuccess(box);
+              }
+              return StandardButton(box->exec());
+          '@ @'
+              QMessageBox box(success ? QMessageBox::Information : QMessageBox::Icon(int(icon)), title, text,
+                              QMessageBox::StandardButtons(int(buttons)), (QWidget*)parent);
+              if (success) {
+                  Spotlight::MarkSuccess(&box);
+              }
+              return StandardButton(box.exec());
+          '@
+          $text = Swap-Text $text @'
+              connect(m_dialog, &QProgressDialog::canceled, this, &QtProgressDialog::canceled);
+          '@ @'
+              connect(m_dialog.data(), &QProgressDialog::canceled, this, &QtProgressDialog::canceled);
+          '@
+          Save-Source $path $text
+          $path = 'qt_common/util/content.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              const auto result = ContentManager::VerifyGameContents(*system, game_path, callback);
+
+          '@ @'
+              const auto result = ContentManager::VerifyGameContents(*system, game_path, callback);
+              progress->close();
+
+          '@
+          Save-Source $path $text
+          git diff --stat | Select-Object -Last 1
+
+      - name: Free the old images right after a state load
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+          # Z4-2: free the images of before a load at once, not after the first frame. Off unless EDEN_NX2_LOAD_FREE_IMAGES=1 (nx2_switches.txt), until a test of Mario Kart World on AMD shows that it is needed.
+          $path = 'video_core/texture_cache/texture_cache.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              // An image made on these pages uploads guest memory again: the load put its data there.
+              ClearStale(0, size_t{1} << 48);
+              return stats;
+          '@ @'
+              // An image made on these pages uploads guest memory again: the load put its data there.
+              ClearStale(0, size_t{1} << 48);
+              if constexpr (requires { runtime.CurrentTick(); }) {
+                  const char* const free_now = std::getenv("EDEN_NX2_LOAD_FREE_IMAGES");
+                  if (free_now != nullptr && free_now[0] == '1') {
+                      // Free the images above now, not after the first frame, which makes them all again.
+                      const u64 before = gpu_sentenced_bytes;
+                      runtime.Finish();
+                      while (!gpu_sentenced_images.empty() &&
+                             runtime.IsFree(gpu_sentenced_images.front().tick)) {
+                          gpu_sentenced_bytes -= gpu_sentenced_images.front().bytes;
+                          gpu_sentenced_images.pop_front();
+                      }
+                      LOG_INFO(HW_GPU, "Save state load: {} MiB of old images freed at once",
+                               (before - gpu_sentenced_bytes) >> 20);
+                  }
+              }
+              return stats;
+          '@
+          Save-Source $path $text
           git diff --stat | Select-Object -Last 1
 
       - name: Exclude build directories from Windows Defender
