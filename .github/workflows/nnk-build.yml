@@ -20,6 +20,7 @@ name: nnk-build
 # slowly (a GPU in a USB4 dock), the library search finds Korean and numbers, two hide-game fixes.
 # v6g: v6f, and states also keep the events and the video channels of the driver service (NieR:Automata).
 # v6h: v6g, with the fixes of the code review of 2026-12-28 (graphics and system, see the two last edit steps).
+# v6m: v6k with official fixes of 28 and 29 December (the last edit step).
 # v6k: v6j with the fixes of the fifth and sixth review rounds (the last edit steps).
 # v6j: v6i with the fixes of the fourth review round and a library window that keeps its place (the three last edit steps).
 # v6i: v6h, with its two faster read paths off unless a switch turns them on (NieR:Automata's intro).
@@ -46,7 +47,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v6k
+          - variant: v6m
             later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
@@ -6949,6 +6950,1265 @@ jobs:
                   }
               }
               return stats;
+          '@
+          Save-Source $path $text
+          git diff --stat | Select-Object -Last 1
+
+      - name: Apply the official fixes of 28 and 29 December
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+
+          # #4203: a shader program stays alive while a draw or dispatch reads it, also when the game writes over it meanwhile.
+          $path = 'video_core/shader_cache.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              struct Entry {
+                  VAddr addr_start;
+                  VAddr addr_end;
+                  ShaderInfo* data;
+
+                  bool is_memory_marked = true;
+
+          '@ @'
+              struct Entry {
+                  VAddr addr_start;
+                  VAddr addr_end;
+                  std::shared_ptr<const ShaderInfo> data;
+
+                  bool is_memory_marked = true;
+
+          '@
+          $text = Swap-Text $text @'
+
+              /// @brief Returns information about the current compute shader
+              /// @return Pointer to a valid shader, nullptr on error
+              const ShaderInfo* ComputeShader();
+
+              /// EDEN_NX2_RENDER_UNLEND_DISPATCH, on the back: the current compute shader when it is known
+              /// already (nothing translated); nullptr otherwise.
+          '@ @'
+
+              /// @brief Returns information about the current compute shader
+              /// @return Pointer to a valid shader, nullptr on error
+              std::shared_ptr<const ShaderInfo> ComputeShader();
+
+              /// EDEN_NX2_RENDER_UNLEND_DISPATCH, on the back: the current compute shader when it is known
+              /// already (nothing translated); nullptr otherwise.
+          '@
+          $text = Swap-Text $text @'
+
+              /// EDEN_NX2_RENDER_UNLEND_DISPATCH, on the back: the current compute shader when it is known
+              /// already (nothing translated); nullptr otherwise.
+              [[nodiscard]] const ShaderInfo* KnownComputeShader() const;
+              /// ComputeShader's checks for a shader KnownComputeShader found: false, having done nothing,
+              /// when a game hook acts on it (the lent dispatch runs it); else the trap guards, which throw
+              /// as ComputeShader's do, and the network bypass's bookkeeping.
+          '@ @'
+
+              /// EDEN_NX2_RENDER_UNLEND_DISPATCH, on the back: the current compute shader when it is known
+              /// already (nothing translated); nullptr otherwise.
+              [[nodiscard]] std::shared_ptr<const ShaderInfo> KnownComputeShader() const;
+              /// ComputeShader's checks for a shader KnownComputeShader found: false, having done nothing,
+              /// when a game hook acts on it (the lent dispatch runs it); else the trap guards, which throw
+              /// as ComputeShader's do, and the network bypass's bookkeeping.
+          '@
+          $text = Swap-Text $text @'
+              void GetGraphicsEnvironments(GraphicsEnvironments& result,
+                                           const std::array<u64, NUM_PROGRAMS>& unique_hashes);
+
+              std::array<const ShaderInfo*, NUM_PROGRAMS> shader_infos{};
+              bool last_shaders_valid = false;
+
+              /// True when no shader register, mapping, or removal changed since the last valid RefreshStages.
+          '@ @'
+              void GetGraphicsEnvironments(GraphicsEnvironments& result,
+                                           const std::array<u64, NUM_PROGRAMS>& unique_hashes);
+
+              /// Owned: a guest CPU write removes programs from the cache while a draw reads these.
+              std::array<std::shared_ptr<const ShaderInfo>, NUM_PROGRAMS> shader_infos{};
+              bool last_shaders_valid = false;
+
+              /// True when no shader register, mapping, or removal changed since the last valid RefreshStages.
+          '@
+          $text = Swap-Text $text @'
+              /// @note Doesn't check for ranges, the given address has to be the start of the shader
+              /// @param addr Start address of the shader, this doesn't cache for region
+              /// @return Pointer to a valid shader, nullptr when nothing is found
+              ShaderInfo* TryGet(VAddr addr) const;
+
+              /// @brief Register in the cache a given entry
+              /// @param data Shader to store in the cache
+          '@ @'
+              /// @note Doesn't check for ranges, the given address has to be the start of the shader
+              /// @param addr Start address of the shader, this doesn't cache for region
+              /// @return Pointer to a valid shader, nullptr when nothing is found
+              std::shared_ptr<const ShaderInfo> TryGet(VAddr addr) const;
+
+              /// @brief Register in the cache a given entry
+              /// @param data Shader to store in the cache
+          '@
+          $text = Swap-Text $text @'
+              /// @param data Shader to store in the cache
+              /// @param addr Start address of the shader that will be registered
+              /// @param size Size in bytes of the shader
+              void Register(std::unique_ptr<ShaderInfo> data, VAddr addr, size_t size);
+
+              /// @brief Invalidate pages in a given region
+              /// @pre invalidation_mutex is locked
+          '@ @'
+              /// @param data Shader to store in the cache
+              /// @param addr Start address of the shader that will be registered
+              /// @param size Size in bytes of the shader
+              void Register(std::shared_ptr<const ShaderInfo> data, VAddr addr, size_t size);
+
+              /// @brief Invalidate pages in a given region
+              /// @pre invalidation_mutex is locked
+          '@
+          $text = Swap-Text $text @'
+
+              /// @brief Creates a new entry in the lookup cache and returns its pointer
+              /// @pre lookup_mutex is locked
+              Entry* NewEntry(VAddr addr, VAddr addr_end, ShaderInfo* data);
+
+              /// @brief Create a new shader entry and register it
+          '@ @'
+
+              /// @brief Creates a new entry in the lookup cache and returns its pointer
+              /// @pre lookup_mutex is locked
+              Entry* NewEntry(VAddr addr, VAddr addr_end, std::shared_ptr<const ShaderInfo> data);
+
+              /// @brief Create a new shader entry and register it
+          '@
+          $text = Swap-Text $text @'
+
+              /// @brief Create a new shader entry and register it
+              const ShaderInfo* MakeShaderInfo(GenericEnvironment& env, VAddr cpu_addr);
+
+              std::exception_ptr LookupRejection(VAddr addr, GPUVAddr gpu_addr, u64 map_serial);
+              void RememberRejection(VAddr addr, GPUVAddr gpu_addr, u64 map_serial);
+          '@ @'
+
+              /// @brief Create a new shader entry and register it
+              std::shared_ptr<const ShaderInfo> MakeShaderInfo(GenericEnvironment& env, VAddr cpu_addr);
+
+              std::exception_ptr LookupRejection(VAddr addr, GPUVAddr gpu_addr, u64 map_serial);
+              void RememberRejection(VAddr addr, GPUVAddr gpu_addr, u64 map_serial);
+          '@
+          $text = Swap-Text $text @'
+
+              ::Common::unordered_map<u64, std::unique_ptr<Entry>> lookup_cache;
+              ::Common::unordered_map<u64, std::vector<Entry*>> invalidation_cache;
+              std::vector<std::unique_ptr<ShaderInfo>> storage;
+              std::vector<Entry*> marked_for_removal;
+
+              struct Rejection {
+          '@ @'
+
+              ::Common::unordered_map<u64, std::unique_ptr<Entry>> lookup_cache;
+              ::Common::unordered_map<u64, std::vector<Entry*>> invalidation_cache;
+              std::vector<Entry*> marked_for_removal;
+
+              struct Rejection {
+          '@
+          $text = Swap-Text $text @'
+
+              struct StageAddrEntry {
+                  GPUVAddr gpu_addr{};
+                  const ShaderInfo* info{};
+              };
+              static constexpr size_t StageAddrCacheSize = 1024;
+              std::array<StageAddrEntry, StageAddrCacheSize> stage_addr_cache{};
+          '@ @'
+
+              struct StageAddrEntry {
+                  GPUVAddr gpu_addr{};
+                  std::shared_ptr<const ShaderInfo> info;
+              };
+              static constexpr size_t StageAddrCacheSize = 1024;
+              std::array<StageAddrEntry, StageAddrCacheSize> stage_addr_cache{};
+          '@
+          Save-Source $path $text
+          $path = 'video_core/shader_cache.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              const auto& regs{maxwell3d->regs};
+              const bool native = maxwell3d->GetNativeMacroEngine().native_turing;
+              for (size_t index = 0; index < NUM_PROGRAMS; ++index) {
+                  const ShaderInfo* const info = shader_infos[index];
+                  if (unique_hashes[index] == 0 || !info || info->unique_hash != unique_hashes[index]) {
+                      continue;
+                  }
+          '@ @'
+              const auto& regs{maxwell3d->regs};
+              const bool native = maxwell3d->GetNativeMacroEngine().native_turing;
+              for (size_t index = 0; index < NUM_PROGRAMS; ++index) {
+                  const auto& info = shader_infos[index];
+                  if (unique_hashes[index] == 0 || !info || info->unique_hash != unique_hashes[index]) {
+                      continue;
+                  }
+          '@
+          $text = Swap-Text $text @'
+              const GPUVAddr address{kepler_compute->regs.code_loc.Address() +
+                                     kepler_compute->launch_description.program_start};
+              const std::optional<VAddr> cpu_address{gpu_memory->GpuToCpuAddress(address)};
+              const ShaderInfo* const info = cpu_address ? TryGet(*cpu_address) : nullptr;
+              if (!info) {
+                  return std::nullopt;
+              }
+          '@ @'
+              const GPUVAddr address{kepler_compute->regs.code_loc.Address() +
+                                     kepler_compute->launch_description.program_start};
+              const std::optional<VAddr> cpu_address{gpu_memory->GpuToCpuAddress(address)};
+              const auto info = cpu_address ? TryGet(*cpu_address) : nullptr;
+              if (!info) {
+                  return std::nullopt;
+              }
+          '@
+          $text = Swap-Text $text @'
+              {
+                  std::scoped_lock lock{lookup_mutex};
+                  for (const auto& [addr, entry] : lookup_cache) {
+                      const ShaderInfo* const info = entry->data;
+                      if (info->lowered_native &&
+                          (VideoCore::Nx2Debug::IsRejected(info->unique_hash) ||
+                           VideoCore::Nx2Debug::IsRejected(info->lowered_native->native_program_key))) {
+          '@ @'
+              {
+                  std::scoped_lock lock{lookup_mutex};
+                  for (const auto& [addr, entry] : lookup_cache) {
+                      const auto& info = entry->data;
+                      if (info->lowered_native &&
+                          (VideoCore::Nx2Debug::IsRejected(info->unique_hash) ||
+                           VideoCore::Nx2Debug::IsRejected(info->lowered_native->native_program_key))) {
+          '@
+          $text = Swap-Text $text @'
+                  return last_shaders_valid;
+              }
+              if (!cache_valid) {
+                  stage_addr_cache = {};
+              }
+              seen_removal_serial = removals;
+              seen_map_serial = map_serial;
+          '@ @'
+                  return last_shaders_valid;
+              }
+              if (!cache_valid) {
+                  for (StageAddrEntry& entry : stage_addr_cache) {
+                      if (entry.info) {
+                          entry = {};
+                      }
+                  }
+              }
+              seen_removal_serial = removals;
+              seen_map_serial = map_serial;
+          '@
+          $text = Swap-Text $text @'
+              const bool mesh{native && maxwell3d->regs.IsMeshEnabled()};
+              for (size_t index = 0; index < Tegra::Engines::Maxwell3D::Regs::MaxShaderProgram; ++index) {
+                  if (!maxwell3d->regs.IsShaderConfigEnabled(index)) {
+                      unique_hashes[index] = 0;
+                      continue;
+                  }
+          '@ @'
+              const bool mesh{native && maxwell3d->regs.IsMeshEnabled()};
+              for (size_t index = 0; index < Tegra::Engines::Maxwell3D::Regs::MaxShaderProgram; ++index) {
+                  if (!maxwell3d->regs.IsShaderConfigEnabled(index)) {
+                      shader_infos[index].reset();
+                      unique_hashes[index] = 0;
+                      continue;
+                  }
+          '@
+          $text = Swap-Text $text @'
+                  const auto program{static_cast<Tegra::Engines::Maxwell3D::Regs::ShaderType>(index)};
+                  if (program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Pixel &&
+                      !maxwell3d->regs.rasterize_enable) {
+                      unique_hashes[index] = 0;
+                      continue;
+                  }
+          '@ @'
+                  const auto program{static_cast<Tegra::Engines::Maxwell3D::Regs::ShaderType>(index)};
+                  if (program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Pixel &&
+                      !maxwell3d->regs.rasterize_enable) {
+                      shader_infos[index].reset();
+                      unique_hashes[index] = 0;
+                      continue;
+                  }
+          '@
+          $text = Swap-Text $text @'
+                  }
+                  if (mesh && program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Geometry) {
+                      // A header without code: the mesh program's environment reads its output map.
+                      unique_hashes[index] = 0;
+                      continue;
+                  }
+          '@ @'
+                  }
+                  if (mesh && program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Geometry) {
+                      // A header without code: the mesh program's environment reads its output map.
+                      shader_infos[index].reset();
+                      unique_hashes[index] = 0;
+                      continue;
+                  }
+          '@
+          $text = Swap-Text $text @'
+                  const size_t cache_idx =
+                      static_cast<size_t>(((shader_addr >> 6) * 0x9E3779B97F4A7C15ULL) >> 54);
+                  StageAddrEntry& cache_entry = stage_addr_cache[cache_idx];
+                  const ShaderInfo* shader_info =
+                      (cache_entry.info != nullptr && cache_entry.gpu_addr == shader_addr)
+                          ? cache_entry.info
+                          : nullptr;
+                  if (!shader_info) {
+                      const std::optional<VAddr> cpu_shader_addr{gpu_memory->GpuToCpuAddress(shader_addr)};
+                      if (!cpu_shader_addr) {
+                          LOG_ERROR(HW_GPU, "Invalid GPU address for shader {:#016x}", shader_addr);
+          '@ @'
+                  const size_t cache_idx =
+                      static_cast<size_t>(((shader_addr >> 6) * 0x9E3779B97F4A7C15ULL) >> 54);
+                  StageAddrEntry& cache_entry = stage_addr_cache[cache_idx];
+                  if (!cache_entry.info || cache_entry.gpu_addr != shader_addr) {
+                      const std::optional<VAddr> cpu_shader_addr{gpu_memory->GpuToCpuAddress(shader_addr)};
+                      if (!cpu_shader_addr) {
+                          LOG_ERROR(HW_GPU, "Invalid GPU address for shader {:#016x}", shader_addr);
+          '@
+          $text = Swap-Text $text @'
+                          last_shaders_valid = false;
+                          return false;
+                      }
+                      shader_info = TryGet(*cpu_shader_addr);
+                      if (!shader_info) {
+          '@ @'
+                          last_shaders_valid = false;
+                          return false;
+                      }
+                      auto shader_info = TryGet(*cpu_shader_addr);
+                      if (!shader_info) {
+          '@
+          $text = Swap-Text $text @'
+                              throw;
+                          }
+                      }
+                      cache_entry = {shader_addr, shader_info};
+                  }
+          '@ @'
+                              throw;
+                          }
+                      }
+                      cache_entry = {shader_addr, std::move(shader_info)};
+                  }
+          '@
+          $text = Swap-Text $text @'
+                  }
+                  shader_infos[index] = shader_info;
+                  unique_hashes[index] = shader_info->unique_hash;
+          '@ @'
+                  }
+                  const auto& shader_info = cache_entry.info;
+                  unique_hashes[index] = shader_info->unique_hash;
+          '@
+          $text = Swap-Text $text @'
+                  unique_hashes[index] = shader_info->unique_hash;
+                  if (mesh && (program == Tegra::Engines::Maxwell3D::Regs::ShaderType::VertexB ||
+                               program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Tessellation)) {
+                      unique_hashes[index] ^= MeshStateHash();
+          '@ @'
+                  unique_hashes[index] = shader_info->unique_hash;
+                  // A stage that keeps its program leaves the reference count alone.
+                  if (shader_infos[index] != shader_info) {
+                      shader_infos[index] = shader_info;
+                  }
+                  if (mesh && (program == Tegra::Engines::Maxwell3D::Regs::ShaderType::VertexB ||
+                               program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Tessellation)) {
+                      unique_hashes[index] ^= MeshStateHash();
+          '@
+          $text = Swap-Text $text @'
+              return false;
+          }
+
+          const ShaderInfo* ShaderCache::ComputeShader() {
+              const GPUVAddr program_base{kepler_compute->regs.code_loc.Address()};
+              const auto& qmd{kepler_compute->launch_description};
+              const GPUVAddr shader_addr{program_base + qmd.program_start};
+          '@ @'
+              return false;
+          }
+
+          std::shared_ptr<const ShaderInfo> ShaderCache::ComputeShader() {
+              const GPUVAddr program_base{kepler_compute->regs.code_loc.Address()};
+              const auto& qmd{kepler_compute->launch_description};
+              const GPUVAddr shader_addr{program_base + qmd.program_start};
+          '@
+          $text = Swap-Text $text @'
+                  LOG_ERROR(HW_GPU, "Invalid GPU address for shader {:#016x}", shader_addr);
+                  return nullptr;
+              }
+              const ShaderInfo* shader = TryGet(*cpu_shader_addr);
+              if (shader) {
+                  if (shader->lowered_native &&
+                      !Shader::Ampere::VerifyTrapGuards(shader->lowered_native->trap_prefix,
+          '@ @'
+                  LOG_ERROR(HW_GPU, "Invalid GPU address for shader {:#016x}", shader_addr);
+                  return nullptr;
+              }
+              auto shader = TryGet(*cpu_shader_addr);
+              if (shader) {
+                  if (shader->lowered_native &&
+                      !Shader::Ampere::VerifyTrapGuards(shader->lowered_native->trap_prefix,
+          '@
+          $text = Swap-Text $text @'
+              return shader;
+          }
+
+          const ShaderInfo* ShaderCache::KnownComputeShader() const {
+              const auto& qmd{kepler_compute->launch_description};
+              const std::optional<VAddr> cpu_shader_addr{
+                  gpu_memory->GpuToCpuAddress(kepler_compute->regs.code_loc.Address() + qmd.program_start)};
+          '@ @'
+              return shader;
+          }
+
+          std::shared_ptr<const ShaderInfo> ShaderCache::KnownComputeShader() const {
+              const auto& qmd{kepler_compute->launch_description};
+              const std::optional<VAddr> cpu_shader_addr{
+                  gpu_memory->GpuToCpuAddress(kepler_compute->regs.code_loc.Address() + qmd.program_start)};
+          '@
+          $text = Swap-Text $text @'
+              }
+          }
+
+          ShaderInfo* ShaderCache::TryGet(VAddr addr) const {
+              std::scoped_lock lock{lookup_mutex};
+
+              const auto it = lookup_cache.find(addr);
+          '@ @'
+              }
+          }
+
+          std::shared_ptr<const ShaderInfo> ShaderCache::TryGet(VAddr addr) const {
+              std::scoped_lock lock{lookup_mutex};
+
+              const auto it = lookup_cache.find(addr);
+          '@
+          $text = Swap-Text $text @'
+              return it->second->data;
+          }
+
+          void ShaderCache::Register(std::unique_ptr<ShaderInfo> data, VAddr addr, size_t size) {
+              std::scoped_lock lock{invalidation_mutex, lookup_mutex};
+
+              const VAddr addr_end = addr + size;
+          '@ @'
+              return it->second->data;
+          }
+
+          void ShaderCache::Register(std::shared_ptr<const ShaderInfo> data, VAddr addr, size_t size) {
+              std::scoped_lock lock{invalidation_mutex, lookup_mutex};
+
+              const VAddr addr_end = addr + size;
+          '@
+          $text = Swap-Text $text @'
+              std::scoped_lock lock{invalidation_mutex, lookup_mutex};
+
+              const VAddr addr_end = addr + size;
+              Entry* const entry = NewEntry(addr, addr_end, data.get());
+              page_filter.Mark(addr, size);
+
+              const u64 page_end = (addr_end + LICHII_PAGESIZE - 1) >> LICHII_PAGEBITS;
+          '@ @'
+              std::scoped_lock lock{invalidation_mutex, lookup_mutex};
+
+              const VAddr addr_end = addr + size;
+              Entry* const entry = NewEntry(addr, addr_end, std::move(data));
+              page_filter.Mark(addr, size);
+
+              const u64 page_end = (addr_end + LICHII_PAGESIZE - 1) >> LICHII_PAGEBITS;
+          '@
+          $text = Swap-Text $text @'
+                  invalidation_cache[page].push_back(entry);
+              }
+
+              storage.push_back(std::move(data));
+
+              device_memory.UpdatePagesCachedCount(addr, size, 1);
+          }
+
+          '@ @'
+                  invalidation_cache[page].push_back(entry);
+              }
+
+              device_memory.UpdatePagesCachedCount(addr, size, 1);
+          }
+
+          '@
+          $text = Swap-Text $text @'
+              std::ranges::sort(marked_for_removal);
+              marked_for_removal.erase(std::unique(marked_for_removal.begin(), marked_for_removal.end()),
+                                       marked_for_removal.end());
+              // Linear growth anyways - maybe consider static_vector instead?
+              boost::container::small_vector<ShaderInfo*, 16> removed_shaders;
+              std::scoped_lock lock{lookup_mutex};
+              for (Entry* const entry : marked_for_removal) {
+          '@ @'
+              std::ranges::sort(marked_for_removal);
+              marked_for_removal.erase(std::unique(marked_for_removal.begin(), marked_for_removal.end()),
+                                       marked_for_removal.end());
+              std::scoped_lock lock{lookup_mutex};
+              for (Entry* const entry : marked_for_removal) {
+          '@
+          $text = Swap-Text $text @'
+              std::scoped_lock lock{lookup_mutex};
+              for (Entry* const entry : marked_for_removal) {
+                  removed_shaders.push_back(entry->data);
+                  auto const it = lookup_cache.find(entry->addr_start);
+                  ASSERT(it != lookup_cache.end());
+                  lookup_cache.erase(it);
+          '@ @'
+              std::scoped_lock lock{lookup_mutex};
+              for (Entry* const entry : marked_for_removal) {
+                  auto const it = lookup_cache.find(entry->addr_start);
+                  ASSERT(it != lookup_cache.end());
+                  lookup_cache.erase(it);
+          '@
+          $text = Swap-Text $text @'
+              }
+              marked_for_removal.clear();
+
+              if (!removed_shaders.empty()) {
+                  Nx2FastDraw::Break(Nx2FastDraw::Reason::Invalidation);
+                  removal_serial.fetch_add(1, std::memory_order_release);
+                  if (removed_shaders.size() > 16) {
+                      std::ranges::sort(removed_shaders, std::less<ShaderInfo*>{});
+                      std::erase_if(storage, [&removed_shaders](const std::unique_ptr<ShaderInfo>& shader) {
+                          return std::binary_search(removed_shaders.begin(), removed_shaders.end(),
+                                                    shader.get(), std::less<ShaderInfo*>{});
+                      });
+                  } else {
+                      std::erase_if(storage, [&removed_shaders](const std::unique_ptr<ShaderInfo>& shader) {
+                          return std::ranges::find(removed_shaders, shader.get()) != removed_shaders.end();
+                      });
+                  }
+              }
+          }
+
+          void ShaderCache::InvalidatePageEntries(std::vector<Entry*>& entries, VAddr addr, VAddr addr_end) {
+          '@ @'
+              }
+              marked_for_removal.clear();
+
+              Nx2FastDraw::Break(Nx2FastDraw::Reason::Invalidation);
+              removal_serial.fetch_add(1, std::memory_order_release);
+          }
+
+          void ShaderCache::InvalidatePageEntries(std::vector<Entry*>& entries, VAddr addr, VAddr addr_end) {
+          '@
+          $text = Swap-Text $text @'
+              device_memory.UpdatePagesCachedCount(addr, size, -1);
+          }
+
+          ShaderCache::Entry* ShaderCache::NewEntry(VAddr addr, VAddr addr_end, ShaderInfo* data) {
+              auto entry = std::make_unique<Entry>(Entry{addr, addr_end, data});
+              Entry* const entry_pointer = entry.get();
+
+              lookup_cache.emplace(addr, std::move(entry));
+          '@ @'
+              device_memory.UpdatePagesCachedCount(addr, size, -1);
+          }
+
+          ShaderCache::Entry* ShaderCache::NewEntry(VAddr addr, VAddr addr_end,
+                                                    std::shared_ptr<const ShaderInfo> data) {
+              auto entry = std::make_unique<Entry>(Entry{addr, addr_end, std::move(data)});
+              Entry* const entry_pointer = entry.get();
+
+              lookup_cache.emplace(addr, std::move(entry));
+          '@
+          $text = Swap-Text $text @'
+              return entry_pointer;
+          }
+
+          const ShaderInfo* ShaderCache::MakeShaderInfo(GenericEnvironment& env, VAddr cpu_addr) {
+              auto info = std::make_unique<ShaderInfo>();
+              if (const std::optional<u64> cached_hash{env.Analyze()}) {
+                  info->unique_hash = *cached_hash;
+                  info->size_bytes = env.CachedSizeBytes();
+          '@ @'
+              return entry_pointer;
+          }
+
+          std::shared_ptr<const ShaderInfo> ShaderCache::MakeShaderInfo(GenericEnvironment& env,
+                                                                        VAddr cpu_addr) {
+              auto info = std::make_shared<ShaderInfo>();
+              if (const std::optional<u64> cached_hash{env.Analyze()}) {
+                  info->unique_hash = *cached_hash;
+                  info->size_bytes = env.CachedSizeBytes();
+          '@
+          $text = Swap-Text $text @'
+                  shader_cache_v2->RecordProgram(*record);
+              }
+              const size_t size_bytes{env.SourceSizeBytes() ? env.SourceSizeBytes() : info->size_bytes};
+              const ShaderInfo* const result{info.get()};
+              Register(std::move(info), cpu_addr, size_bytes);
+              return result;
+          }
+
+          } // namespace VideoCommon
+          '@ @'
+                  shader_cache_v2->RecordProgram(*record);
+              }
+              const size_t size_bytes{env.SourceSizeBytes() ? env.SourceSizeBytes() : info->size_bytes};
+              Register(info, cpu_addr, size_bytes);
+              return info;
+          }
+
+          } // namespace VideoCommon
+          '@
+          Save-Source $path $text
+          $path = 'video_core/renderer_vulkan/vk_pipeline_cache.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
+              VideoCommon::GpuSplit::BackOwned("PipelineCache::CurrentComputePipeline");
+
+              const ShaderInfo* const shader{ComputeShader()};
+              if (!shader) {
+                  return nullptr;
+              }
+          '@ @'
+          ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
+              VideoCommon::GpuSplit::BackOwned("PipelineCache::CurrentComputePipeline");
+
+              const auto shader{ComputeShader()};
+              if (!shader) {
+                  return nullptr;
+              }
+          '@
+          $text = Swap-Text $text @'
+              const bool is_new{it == compute_cache.end()};
+              if (is_new) {
+                  auto created{CreateComputePipeline(key, shader)};
+                  const auto stored_key =
+                      created.pipeline ? TranslatedComputeKey(lookup, created.depends_on_local_memory_layout)
+                                       : lookup;
+          '@ @'
+              const bool is_new{it == compute_cache.end()};
+              if (is_new) {
+                  auto created{CreateComputePipeline(key, shader.get())};
+                  const auto stored_key =
+                      created.pipeline ? TranslatedComputeKey(lookup, created.depends_on_local_memory_layout)
+                                       : lookup;
+          '@
+          $text = Swap-Text $text @'
+                  // The translation dropped accesses through a pointer that was null back then. Which slots
+                  // the game fills depends on the area, so the new one keeps binding every pointer this one
+                  // binds, null now or not: a null pointer binds nothing.
+                  auto rebuilt{CreateComputePipeline(key, shader, entry->mapped_pointers)};
+                  // The current translation keeps running until the new one's driver compile is done.
+                  if (rebuilt.pipeline && entry->pipeline && !rebuilt.pipeline->IsBuilt()) {
+                      entry->pending_rebuild =
+          '@ @'
+                  // The translation dropped accesses through a pointer that was null back then. Which slots
+                  // the game fills depends on the area, so the new one keeps binding every pointer this one
+                  // binds, null now or not: a null pointer binds nothing.
+                  auto rebuilt{CreateComputePipeline(key, shader.get(), entry->mapped_pointers)};
+                  // The current translation keeps running until the new one's driver compile is done.
+                  if (rebuilt.pipeline && entry->pipeline && !rebuilt.pipeline->IsBuilt()) {
+                      entry->pending_rebuild =
+          '@
+          $text = Swap-Text $text @'
+
+          ComputePipeline* PipelineCache::UnlentComputePipeline(u64& native_key) {
+              VideoCommon::GpuSplit::BackOwned("PipelineCache::UnlentComputePipeline");
+              const ShaderInfo* const shader{KnownComputeShader()};
+              if (!shader) {
+                  return nullptr;
+              }
+          '@ @'
+
+          ComputePipeline* PipelineCache::UnlentComputePipeline(u64& native_key) {
+              VideoCommon::GpuSplit::BackOwned("PipelineCache::UnlentComputePipeline");
+              const auto shader{KnownComputeShader()};
+              if (!shader) {
+                  return nullptr;
+              }
+          '@
+          $text = Swap-Text $text @'
+              if (!entry.pipeline || entry.pending_rebuild ||
+                  (!entry.null_pointer_slots.empty() && entry.rebuilds < MaxComputeRebuilds &&
+                   StaleNullPointerSlot(entry)) ||
+                  !KnownComputeShaderChecks(shader)) {
+                  return nullptr;
+              }
+              native_key = shader->lowered_native ? shader->lowered_native->native_program_key : 0;
+          '@ @'
+              if (!entry.pipeline || entry.pending_rebuild ||
+                  (!entry.null_pointer_slots.empty() && entry.rebuilds < MaxComputeRebuilds &&
+                   StaleNullPointerSlot(entry)) ||
+                  !KnownComputeShaderChecks(shader.get())) {
+                  return nullptr;
+              }
+              native_key = shader->lowered_native ? shader->lowered_native->native_program_key : 0;
+          '@
+          Save-Source $path $text
+          $path = 'video_core/renderer_opengl/gl_shader_cache.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          const VideoCommon::ShaderInfo* const shader{ComputeShader()};
+          '@ @'
+          const auto shader{ComputeShader()};
+          '@
+          $text = Swap-Text $text @'
+              pipeline = CreateComputePipeline(key, shader);
+          '@ @'
+              pipeline = CreateComputePipeline(key, shader.get());
+          '@
+          Save-Source $path $text
+
+          # #4201: queued GPU maps own the address space, the game can close it before the GPU thread gets there.
+          $path = 'core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          [gmmu = gmmu.get(), 
+          '@ @'
+          [gmmu = gmmu, 
+          '@ 5
+          Save-Source $path $text
+
+          # #4190: frame generation comes back after a lasting jump in the frame rate.
+          $path = 'video_core/renderer_vulkan/present/frame_gen_pacer.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          constexpr f32 MINIMUM_BASE_RATE = 10.0f;
+          constexpr f32 BURST_CADENCE_RATIO = 3.0f;
+          constexpr f32 BURST_TARGET_RATIO = 2.0f;
+          constexpr f32 PROBE_THROUGHPUT_TOLERANCE = 0.95f;
+          constexpr f32 PROBE_BASE_COLLAPSE_RATIO = 0.70f;
+          constexpr f32 PROBE_MARGINAL_GAIN = 1.15f;
+          '@ @'
+          constexpr f32 MINIMUM_BASE_RATE = 10.0f;
+          constexpr f32 BURST_CADENCE_RATIO = 3.0f;
+          constexpr f32 BURST_TARGET_RATIO = 2.0f;
+          constexpr auto MAX_BURST_DURATION = std::chrono::milliseconds(100);
+          constexpr f32 PROBE_THROUGHPUT_TOLERANCE = 0.95f;
+          constexpr f32 PROBE_BASE_COLLAPSE_RATIO = 0.70f;
+          constexpr f32 PROBE_MARGINAL_GAIN = 1.15f;
+          '@
+          $text = Swap-Text $text @'
+              plan_log = {};
+          }
+
+          FrameGenPlan FrameGenPacer::Plan(size_t capacity, Clock::duration blocked) {
+              const size_t ceiling = std::min(capacity, Settings::FrameGenMaxGenerations());
+              if (ceiling == 0) {
+                  Reset();
+          '@ @'
+              plan_log = {};
+          }
+
+          FrameGenPlan FrameGenPacer::Plan(size_t capacity, Clock::duration blocked, Clock::time_point now) {
+              const size_t ceiling = std::min(capacity, Settings::FrameGenMaxGenerations());
+              if (ceiling == 0) {
+                  Reset();
+          '@
+          $text = Swap-Text $text @'
+                  return {};
+              }
+
+              const Clock::time_point now = Clock::now();
+              const size_t previous_generations = std::exchange(issued_generations, 0);
+              if (!last_frame) {
+                  last_frame = now;
+          '@ @'
+                  return {};
+              }
+
+              const size_t previous_generations = std::exchange(issued_generations, 0);
+              if (!last_frame) {
+                  last_frame = now;
+          '@
+          $text = Swap-Text $text @'
+                      burst_threshold = std::max(burst_threshold, target_rate * BURST_TARGET_RATIO);
+                  }
+                  if (1.0f / interval_seconds > burst_threshold) {
+                      DeferEvaluations(interval);
+                      output_credit = 0.0f;
+                      return {};
+                  }
+              }
+          '@ @'
+                      burst_threshold = std::max(burst_threshold, target_rate * BURST_TARGET_RATIO);
+                  }
+                  if (1.0f / interval_seconds > burst_threshold) {
+                      // Rejected intervals never update the threshold. After a sustained rate change
+                      // (e.g. 15 to 60 fps), give the new cadence a chance to replace the old one.
+                      burst_duration += interval;
+                      if (burst_duration < MAX_BURST_DURATION) {
+                          DeferEvaluations(interval);
+                          output_credit = 0.0f;
+                          return {};
+                      }
+                      smoothed_interval = 0.0f;
+                      planning_interval = 0.0f;
+                  }
+              }
+          '@
+          $text = Swap-Text $text @'
+                  }
+              }
+
+              if (interval_seconds > 1.0f / MINIMUM_BASE_RATE) {
+                  Stabilize(now);
+          '@ @'
+                  }
+              }
+              burst_duration = {};
+
+              if (interval_seconds > 1.0f / MINIMUM_BASE_RATE) {
+                  Stabilize(now);
+          '@
+          $text = Swap-Text $text @'
+          }
+
+          void FrameGenPacer::Stabilize(Clock::time_point now) {
+              stable_until = now + STABILIZATION_DURATION;
+              probe_until.reset();
+              deficit_since.reset();
+          '@ @'
+          }
+
+          void FrameGenPacer::Stabilize(Clock::time_point now) {
+              burst_duration = {};
+              stable_until = now + STABILIZATION_DURATION;
+              probe_until.reset();
+              deficit_since.reset();
+          '@
+          $text = Swap-Text $text @'
+          }
+
+          void FrameGenPacer::Reset() {
+              last_frame.reset();
+              stable_until.reset();
+              probe_until.reset();
+          '@ @'
+          }
+
+          void FrameGenPacer::Reset() {
+              burst_duration = {};
+              last_frame.reset();
+              stable_until.reset();
+              probe_until.reset();
+          '@
+          Save-Source $path $text
+          $path = 'video_core/renderer_vulkan/present/frame_gen_pacer.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          public:
+              /// blocked: of the time since the last call, how long the renderer waited for the present
+              /// thread to free a frame.
+              [[nodiscard]] FrameGenPlan Plan(size_t capacity,
+                                              std::chrono::steady_clock::duration blocked = {});
+
+              void Reset();
+
+          '@ @'
+          public:
+              /// blocked: of the time since the last call, how long the renderer waited for the present
+              /// thread to free a frame.
+              [[nodiscard]] FrameGenPlan Plan(
+                  size_t capacity, std::chrono::steady_clock::duration blocked = {},
+                  std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+
+              void Reset();
+
+          '@
+          $text = Swap-Text $text @'
+              size_t probe_previous_limit{};
+              size_t limit{};
+              u32 probe_failures{};
+          };
+
+          } // namespace Vulkan
+          '@ @'
+              size_t probe_previous_limit{};
+              size_t limit{};
+              u32 probe_failures{};
+              Clock::duration burst_duration{};
+          };
+
+          } // namespace Vulkan
+          '@
+          Save-Source $path $text
+
+          # #4192: Fortune's Weave checks its table of 1,024 textures in one go.
+          $path = 'video_core/renderer_vulkan/vk_graphics_pipeline.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "common/zstd_compression.h"
+          #include "video_core/renderer_vulkan/fast_graphics_pipeline.h"
+          #include "video_core/renderer_vulkan/maxwell_to_vk.h"
+          #include "video_core/renderer_vulkan/pipeline_statistics.h"
+          '@ @'
+          #include "common/zstd_compression.h"
+          #include "video_core/fire_emblem_upscale.h"
+          #include "video_core/renderer_vulkan/fast_graphics_pipeline.h"
+          #include "video_core/renderer_vulkan/maxwell_to_vk.h"
+          #include "video_core/renderer_vulkan/pipeline_statistics.h"
+          '@
+          $text = Swap-Text $text @'
+                             return desc.handle_program == ~0U && !desc.has_secondary;
+                         });
+              });
+              writes_images = std::ranges::any_of(stage_infos, [&](const Shader::Info& info) {
+                  return any_written(info.image_descriptors) || any_written(info.image_buffer_descriptors);
+              });
+          '@ @'
+                             return desc.handle_program == ~0U && !desc.has_secondary;
+                         });
+              });
+              // Fortune's Weave repeatedly binds a 1,024-entry table in the plaza.
+              // Let cached_handle_array validate it in bulk instead of checking each memo entry.
+              if (texture_memo_eligible && num_textures >= 1024 &&
+                  Settings::GetCurrentProgramID() == VideoCommon::FireEmblemUpscale::ProgramId) {
+                  texture_memo_eligible = !std::ranges::any_of(stage_infos, [](const Shader::Info& info) {
+                      return std::ranges::any_of(info.texture_descriptors, [](const auto& desc) {
+                          return desc.count == 1024 && desc.size_shift >= 2 && desc.size_shift <= 4;
+                      });
+                  });
+              }
+              writes_images = std::ranges::any_of(stage_infos, [&](const Shader::Info& info) {
+                  return any_written(info.image_descriptors) || any_written(info.image_buffer_descriptors);
+              });
+          '@
+          Save-Source $path $text
+
+          # #4006, with the two parts of #3784 it needs: above 1x, images scaled with a draw are sampled from the right image. Not used at 1x.
+          $path = 'video_core/host_shaders/blit_color_msaa.frag'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          layout(location = 0) out vec4 color;
+
+          void main() {
+              color = texelFetch(tex, ivec2(texcoord), gl_SampleID);
+          }
+          '@ @'
+          layout(location = 0) out vec4 color;
+
+          void main() {
+              // At the pixel centre: gl_SampleID lets the driver interpolate at each sample, which can land on
+              // the next texel when the scale is not a whole number.
+              const ivec2 coord = ivec2(interpolateAtOffset(texcoord, vec2(0.0)));
+              color = texelFetch(tex, coord, gl_SampleID);
+          }
+          '@
+          Save-Source $path $text
+          $path = 'video_core/host_shaders/blit_depth_msaa.frag'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          layout(location = 0) in vec2 texcoord;
+
+          void main() {
+              gl_FragDepth = texelFetch(depth_tex, ivec2(texcoord), gl_SampleID).r;
+          }
+          '@ @'
+          layout(location = 0) in vec2 texcoord;
+
+          void main() {
+              // At the pixel centre: gl_SampleID lets the driver interpolate at each sample, which can land on
+              // the next texel when the scale is not a whole number.
+              const ivec2 coord = ivec2(interpolateAtOffset(texcoord, vec2(0.0)));
+              gl_FragDepth = texelFetch(depth_tex, coord, gl_SampleID).r;
+          }
+          '@
+          Save-Source $path $text
+          $path = 'video_core/host_shaders/blit_depth_stencil_msaa.frag'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          layout(location = 0) in vec2 texcoord;
+
+          void main() {
+              gl_FragDepth = texelFetch(depth_tex, ivec2(texcoord), gl_SampleID).r;
+              gl_FragStencilRefARB = int(texelFetch(stencil_tex, ivec2(texcoord), gl_SampleID).r);
+          }
+          '@ @'
+          layout(location = 0) in vec2 texcoord;
+
+          void main() {
+              // At the pixel centre: gl_SampleID lets the driver interpolate at each sample, which can land on
+              // the next texel when the scale is not a whole number.
+              const ivec2 coord = ivec2(interpolateAtOffset(texcoord, vec2(0.0)));
+              gl_FragDepth = texelFetch(depth_tex, coord, gl_SampleID).r;
+              gl_FragStencilRefARB = int(texelFetch(stencil_tex, coord, gl_SampleID).r);
+          }
+          '@
+          Save-Source $path $text
+          $path = 'video_core/renderer_vulkan/vk_texture_cache.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  aspect_mask = ImageAspectMask(info.format);
+              }
+              if (NeedsScaleHelper()) {
+                  if (!BlitScaleHelper(true)) {
+                      current_image = &Image::original_image;
+                      return false;
+          '@ @'
+                  aspect_mask = ImageAspectMask(info.format);
+              }
+              if (NeedsScaleHelper()) {
+                  // The helper takes it in the general layout. BlitScale moves it there itself. The helper
+                  // draws color and depth only: it turns stencil alone down, and there is nothing to record.
+                  constexpr VkImageAspectFlags drawn = VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT;
+                  if (!scaled_has_layout && (aspect_mask & drawn) != 0) {
+                      scheduler->RequestOutsideRenderPassOperationContext();
+                      scheduler->Record(
+                          [image = *scaled_image, aspect = aspect_mask](vk::CommandBuffer cmdbuf) {
+                              const VkImageMemoryBarrier barrier{
+                                  .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                  .pNext = nullptr,
+                                  .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                                  .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                  .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                  .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                  .image = image,
+                                  .subresourceRange{
+                                      .aspectMask = aspect,
+                                      .baseMipLevel = 0,
+                                      .levelCount = VK_REMAINING_MIP_LEVELS,
+                                      .baseArrayLayer = 0,
+                                      .layerCount = VK_REMAINING_ARRAY_LAYERS,
+                                  },
+                              };
+                              cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, barrier);
+                          });
+                      // Only once the barrier is recorded, as in TransitionImageLayout.
+                      scaled_has_layout = true;
+                  }
+                  if (!BlitScaleHelper(true)) {
+                      current_image = &Image::original_image;
+                      return false;
+          '@
+          $text = Swap-Text $text @'
+                  .start = {0, 0},
+                  .end = {s32(dst_width), s32(dst_height)},
+              };
+              const VkExtent2D extent{
+                  .width = (std::max)(scaled_width, info.size.width) >> samples_x,
+                  .height = (std::max)(scaled_height, info.size.height) >> samples_y,
+              };
+
+              auto* view_ptr = blit_view.get();
+              if (aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
+          '@ @'
+                  .start = {0, 0},
+                  .end = {s32(dst_width), s32(dst_height)},
+              };
+              const VkExtent2D extent{.width = dst_width, .height = dst_height};
+
+              auto* view_ptr = blit_view.get();
+              if (aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
+          '@
+          Save-Source $path $text
+          $path = 'video_core/renderer_vulkan/vk_texture_cache.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              std::vector<vk::ImageView> storage_layer_views; ///< By host level * layers + layer
+              VkImageAspectFlags aspect_mask = 0;
+              bool initialized = false;
+          '@ @'
+              std::vector<vk::ImageView> storage_layer_views; ///< By host level * layers + layer
+              VkImageAspectFlags aspect_mask = 0;
+              bool initialized = false;
+              /// Whether scaled_image was given its layout for BlitScaleHelper.
+              bool scaled_has_layout = false;
+          '@
+          Save-Source $path $text
+          $path = 'video_core/renderer_vulkan/vk_texture_cache.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              const auto& resolution = runtime->resolution;
+              const u32 scaled_width = resolution.ScaleUp(info.size.width);
+              const u32 scaled_height = is_2d ? resolution.ScaleUp(info.size.height) : info.size.height;
+              std::unique_ptr<ImageView>& blit_view = scale_up ? scale_view : normal_view;
+              std::optional<Framebuffer>& blit_framebuffer = scale_up ? scale_framebuffer : normal_framebuffer;
+          '@ @'
+              const auto& resolution = runtime->resolution;
+              const u32 scaled_width = resolution.ScaleUp(info.size.width);
+              const u32 scaled_height = is_2d ? resolution.ScaleUp(info.size.height) : info.size.height;
+              // A view takes the image current at its creation: sample the image being scaled from and
+              // render into the other one.
+              const auto view_of = [this](std::unique_ptr<ImageView>& view,
+                                          vk::Image Image::*image) -> ImageView& {
+                  if (!view) {
+                      const auto current = std::exchange(current_image, image);
+                      const auto view_info = ImageViewInfo(ImageViewType::e2D, info.format);
+                      view = std::make_unique<ImageView>(*runtime, view_info, NULL_IMAGE_ID, *this);
+                      current_image = current;
+                  }
+                  return *view;
+              };
+              ImageView& src_view = scale_up ? view_of(normal_view, &Image::original_image)
+                                             : view_of(scale_view, &Image::scaled_image);
+              ImageView& dst_view = scale_up ? view_of(scale_view, &Image::scaled_image)
+                                             : view_of(normal_view, &Image::original_image);
+              std::optional<Framebuffer>& blit_framebuffer = scale_up ? scale_framebuffer : normal_framebuffer;
+          '@
+          $text = Swap-Text $text @'
+              std::optional<Framebuffer>& blit_framebuffer = scale_up ? scale_framebuffer : normal_framebuffer;
+              if (!blit_view) {
+                  const auto view_info = ImageViewInfo(ImageViewType::e2D, info.format);
+                  blit_view = std::make_unique<ImageView>(*runtime, view_info, NULL_IMAGE_ID, *this);
+              }
+
+              const auto [samples_x, samples_y] = VideoCommon::SamplesLog2(info.num_samples);
+              const u32 src_width = (scale_up ? info.size.width : scaled_width) >> samples_x;
+          '@ @'
+              std::optional<Framebuffer>& blit_framebuffer = scale_up ? scale_framebuffer : normal_framebuffer;
+
+              const auto [samples_x, samples_y] = VideoCommon::SamplesLog2(info.num_samples);
+              const u32 src_width = (scale_up ? info.size.width : scaled_width) >> samples_x;
+          '@
+          $text = Swap-Text $text @'
+              };
+              const VkExtent2D extent{.width = dst_width, .height = dst_height};
+
+              auto* view_ptr = blit_view.get();
+              if (aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
+                  if (!blit_framebuffer)
+          '@ @'
+              };
+              const VkExtent2D extent{.width = dst_width, .height = dst_height};
+
+              if (aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
+                  if (!blit_framebuffer)
+          '@
+          $text = Swap-Text $text @'
+              if (aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
+                  if (!blit_framebuffer)
+                      blit_framebuffer.emplace(*runtime, view_ptr, nullptr, extent, scale_up);
+                  if (info.num_samples > 1) {
+          '@ @'
+              if (aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
+                  if (!blit_framebuffer)
+                      blit_framebuffer.emplace(*runtime, &dst_view, nullptr, extent, scale_up);
+                  if (info.num_samples > 1) {
+          '@
+          $text = Swap-Text $text @'
+                  if (info.num_samples > 1) {
+                      runtime->blit_image_helper.BlitColorMSAA(&*blit_framebuffer, *blit_view,
+                          dst_region, src_region);
+                  } else {
+          '@ @'
+                  if (info.num_samples > 1) {
+                      runtime->blit_image_helper.BlitColorMSAA(&*blit_framebuffer, src_view,
+                          dst_region, src_region);
+                  } else {
+          '@
+          $text = Swap-Text $text @'
+                          dst_region, src_region);
+                  } else {
+                      runtime->blit_image_helper.BlitColor(&*blit_framebuffer, *blit_view,
+                          dst_region, src_region, operation, BLIT_OPERATION);
+                  }
+              } else if ((aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+          '@ @'
+                          dst_region, src_region);
+                  } else {
+                      runtime->blit_image_helper.BlitColor(&*blit_framebuffer, src_view,
+                          dst_region, src_region, operation, BLIT_OPERATION);
+                  }
+              } else if ((aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+          '@
+          $text = Swap-Text $text @'
+                  }
+              } else if ((aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+                  if (!blit_framebuffer)
+                      blit_framebuffer.emplace(*runtime, nullptr, view_ptr, extent, scale_up);
+                  const bool has_stencil = (aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+                  const bool can_blit_stencil =
+                      has_stencil && runtime->device.IsExtShaderStencilExportSupported();
+          '@ @'
+                  }
+              } else if ((aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+                  if (!blit_framebuffer)
+                      blit_framebuffer.emplace(*runtime, nullptr, &dst_view, extent, scale_up);
+                  const bool has_stencil = (aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+                  const bool can_blit_stencil =
+                      has_stencil && runtime->device.IsExtShaderStencilExportSupported();
+          '@
+          $text = Swap-Text $text @'
+                  const bool can_blit_stencil =
+                      has_stencil && runtime->device.IsExtShaderStencilExportSupported();
+                  if (info.num_samples > 1) {
+                      runtime->blit_image_helper.BlitDepthStencilMSAA(&*blit_framebuffer, *blit_view,
+                          dst_region, src_region);
+                  } else if (can_blit_stencil) {
+          '@ @'
+                  const bool can_blit_stencil =
+                      has_stencil && runtime->device.IsExtShaderStencilExportSupported();
+                  if (info.num_samples > 1) {
+                      runtime->blit_image_helper.BlitDepthStencilMSAA(&*blit_framebuffer, src_view,
+                          dst_region, src_region);
+                  } else if (can_blit_stencil) {
+          '@
+          $text = Swap-Text $text @'
+                          dst_region, src_region);
+                  } else if (can_blit_stencil) {
+                      runtime->blit_image_helper.BlitDepthStencil(&*blit_framebuffer, *blit_view,
+                          dst_region, src_region, operation, BLIT_OPERATION);
+                  } else {
+          '@ @'
+                          dst_region, src_region);
+                  } else if (can_blit_stencil) {
+                      runtime->blit_image_helper.BlitDepthStencil(&*blit_framebuffer, src_view,
+                          dst_region, src_region, operation, BLIT_OPERATION);
+                  } else {
+          '@
+          $text = Swap-Text $text @'
+                          dst_region, src_region, operation, BLIT_OPERATION);
+                  } else {
+                      runtime->blit_image_helper.BlitDepth(&*blit_framebuffer, *blit_view, dst_region,
+                                                           src_region);
+                  }
+              } else {
+          '@ @'
+                          dst_region, src_region, operation, BLIT_OPERATION);
+                  } else {
+                      runtime->blit_image_helper.BlitDepth(&*blit_framebuffer, src_view, dst_region,
+                                                           src_region);
+                  }
+              } else {
+          '@
+          Save-Source $path $text
+
+          # Mario Kart World's 30 FPS mode is a mod of the game now (Add-Ons): not shown a second time in its settings.
+          $path = 'lichii/configuration/configure_per_game.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          {row("mkw_30fps", tr("30 FPS mode")), row("mkw_60fps", tr("60 FPS mode")),
+          '@ @'
+          {row("mkw_60fps", tr("60 FPS mode")),
+          '@
+          $text = Swap-Text $text @'
+                  QStringLiteral("emulate_bgr565"),
+              };
+              if (!is_switch_2) {
+          '@ @'
+                  QStringLiteral("emulate_bgr565"),
+                  QStringLiteral("mkw_30fps"),
+              };
+              if (!is_switch_2) {
           '@
           Save-Source $path $text
           git diff --stat | Select-Object -Last 1
