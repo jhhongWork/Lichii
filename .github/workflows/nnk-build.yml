@@ -19,6 +19,7 @@ name: nnk-build
 # v6f: v6e, with #4130, #4005 and our own edits: image uploads leave out a stream buffer that the CPU fills
 # slowly (a GPU in a USB4 dock), the library search finds Korean and numbers, two hide-game fixes.
 # v6g: v6f, and states also keep the events and the video channels of the driver service (NieR:Automata).
+# v6h: v6g, with the fixes of the code review of 2026-12-28 (graphics and system, see the two last edit steps).
 # Only this one is built now; the others are in earlier commits.
 on:
   push:
@@ -41,7 +42,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v6g
+          - variant: v6h
             later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
@@ -2016,6 +2017,1099 @@ jobs:
           'library edits applied'
           git diff --stat | Select-Object -Last 1
 
+      - name: Apply the graphics fixes of the review
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/video_core/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/video_core/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+          # Nothing is saved before every edit of every file has matched.
+          $edited = [ordered]@{}
+
+          # G3-6: one missed deadline no longer ends FlyHigh for the session.
+          $path = 'renderer_vulkan/present/flyhigh_frame_gen.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <array>
+          #include <memory>
+
+          '@ @'
+          #include <array>
+          #include <chrono>
+          #include <future>
+          #include <memory>
+          #include <optional>
+          #include <utility>
+          #include <vector>
+
+          '@
+          $text = Swap-Text $text @'
+              /// in-betweens of it and the frame before. Returns how many it made.
+              [[nodiscard]] size_t Process(Scheduler& scheduler, VkImage source, size_t generations);
+          '@ @'
+              /// in-betweens of it and the frame before. Returns how many it made, or nullopt when the
+              /// engine was not done in time or still works on such a late frame: the frame is then not in
+              /// its history, or its result is lost, so the next call must ask for none. Throws
+              /// std::runtime_error when the engine failed or is too slow for good.
+              [[nodiscard]] std::optional<size_t> Process(Scheduler& scheduler, VkImage source,
+                                                          size_t generations);
+          '@
+          $text = Swap-Text $text @'
+              struct Worker;
+
+              VkExtent2D extent;
+          '@ @'
+              struct Worker;
+              using Generated = std::pair<size_t, std::array<std::vector<u8>, MAX_GENERATIONS>>;
+
+              VkExtent2D extent;
+          '@
+          $text = Swap-Text $text @'
+              std::shared_ptr<Worker> worker;
+          };
+          '@ @'
+              std::shared_ptr<Worker> worker;
+
+              /// The job that missed its deadline. While it is valid the worker may still run it.
+              std::future<Generated> late;
+              std::chrono::steady_clock::time_point late_since{};
+              /// Missed deadlines since the last generated frame, and all of them.
+              u32 misses_in_a_row{};
+              u32 misses{};
+          };
+          '@
+          $text = Swap-Text $text @'
+              std::chrono::steady_clock::time_point late_since{};
+          '@ @'
+              std::chrono::steady_clock::time_point late_since{};
+              /// No new job before this: one hitch must not use up all the tries.
+              std::chrono::steady_clock::time_point retry_at{};
+          '@
+          $edited[$path] = $text
+
+          $path = 'renderer_vulkan/present/flyhigh_frame_gen.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          namespace {
+
+          [[noreturn]] void Fail(
+          '@ @'
+          namespace {
+
+          // A hitch (loading, shader compiles) makes FlyHigh miss a deadline or two; a GPU that is too slow
+          // for it misses them all.
+          constexpr u32 MAX_MISSES_IN_A_ROW = 5;
+          // A late job that is not done after this long hangs.
+          constexpr auto LATE_JOB_LIMIT = std::chrono::seconds{10};
+
+          [[noreturn]] void Fail(
+          '@
+          $text = Swap-Text $text @'
+              template<typename Task>
+              auto Run(std::chrono::steady_clock::time_point deadline, Task task) {
+                  using Result
+          '@ @'
+              /// Only while no earlier job is waiting or running.
+              template<typename Task>
+              auto Post(Task task) {
+                  using Result
+          '@
+          $text = Swap-Text $text @'
+                  ready.notify_one();
+                  if (result.wait_until(deadline) != std::future_status::ready) {
+          '@ @'
+                  ready.notify_one();
+                  return result;
+              }
+
+              template<typename Task>
+              auto Run(std::chrono::steady_clock::time_point deadline, Task task) {
+                  auto result = Post(std::move(task));
+                  if (result.wait_until(deadline) != std::future_status::ready) {
+          '@
+          $text = Swap-Text $text @'
+          size_t FlyHighFrameGen::Process(Scheduler& scheduler, VkImage source, size_t generations) {
+              using namespace std::chrono_literals;
+
+          '@ @'
+          std::optional<size_t> FlyHighFrameGen::Process(Scheduler& scheduler, VkImage source,
+                                                         size_t generations) {
+              using namespace std::chrono_literals;
+
+              if (late.valid()) {
+                  // The worker takes one job at a time: leave it alone until the late one is done.
+                  if (late.wait_for(0s) != std::future_status::ready) {
+                      if (std::chrono::steady_clock::now() - late_since > LATE_JOB_LIMIT) {
+                          Fail("the FlyHigh engine does not finish its work");
+                      }
+                      return std::nullopt;
+                  }
+                  // Its real frame is long shown, so the result is dropped. An engine error is thrown here.
+                  generated_once |= late.get().first != 0;
+              }
+
+          '@
+          $text = Swap-Text $text @'
+              auto [made, frames] = worker->Run(
+                  deadline, [source = std::move(source_bytes), wanted = std::min(generations, MAX_GENERATIONS),
+                             bytes = static_cast<size_t>(buffer_size)](Worker::Engine& state) {
+          '@ @'
+              auto result = worker->Post(
+                  [source = std::move(source_bytes), wanted = std::min(generations, MAX_GENERATIONS),
+                   bytes = static_cast<size_t>(buffer_size)](Worker::Engine& state) {
+          '@
+          $text = Swap-Text $text @'
+                      return std::pair{count, std::move(frames)};
+                  });
+          '@ @'
+                      return std::pair{count, std::move(frames)};
+                  });
+              if (result.wait_until(deadline) != std::future_status::ready) {
+                  ++misses;
+                  if (++misses_in_a_row >= MAX_MISSES_IN_A_ROW) {
+                      Fail(fmt::format("{} deadlines missed in a row", misses_in_a_row));
+                  }
+                  if ((misses & (misses - 1)) == 0) {
+                      LOG_WARNING(Render_Vulkan,
+                                  "FlyHigh missed its deadline ({} so far): no generated frames until it is "
+                                  "done",
+                                  misses);
+                  }
+                  late = std::move(result);
+                  late_since = std::chrono::steady_clock::now();
+                  return std::nullopt;
+              }
+              auto [made, frames] = result.get();
+          '@
+          $text = Swap-Text $text @'
+              generated_once |= made != 0;
+              return made;
+          '@ @'
+              generated_once |= made != 0;
+              if (made != 0) {
+                  // Not after a push alone: that is quick on a GPU too slow to generate in time.
+                  misses_in_a_row = 0;
+              }
+              return made;
+          '@
+          $text = Swap-Text $text @'
+                  generated_once |= late.get().first != 0;
+              }
+
+          '@ @'
+                  generated_once |= late.get().first != 0;
+              }
+              if (std::chrono::steady_clock::now() < retry_at) {
+                  return std::nullopt;
+              }
+
+          '@
+          $text = Swap-Text $text @'
+                  ++misses;
+                  if (++misses_in_a_row >= MAX_MISSES_IN_A_ROW) {
+          '@ @'
+                  const auto now = std::chrono::steady_clock::now();
+                  if (now - late_since > std::chrono::seconds{60}) {
+                      // The miss before was another hitch.
+                      misses_in_a_row = 0;
+                  }
+                  ++misses;
+                  if (++misses_in_a_row >= MAX_MISSES_IN_A_ROW) {
+          '@
+          $text = Swap-Text $text @'
+                  late_since = std::chrono::steady_clock::now();
+                  return std::nullopt;
+          '@ @'
+                  late_since = now;
+                  // 2, 4, 8, 16 s: five misses in a row then span at least 30 s.
+                  retry_at = now + std::chrono::seconds{1 << misses_in_a_row};
+                  return std::nullopt;
+          '@
+          $edited[$path] = $text
+
+          # G3-2 and the caller's half of G3-6.
+          $path = 'renderer_vulkan/present/frame_gen.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  try {
+                      made = flyhigh->Process(scheduler, *frame->image, wanted);
+                  } catch (const vk::Exception& error) {
+          '@ @'
+                  try {
+                      // A cold frame generates nothing, so it is spared the wait for the GPU, the readback
+                      // and the push. The first warm frame only pushes, which gives the second one its pair.
+                      if (warm) {
+                          const std::optional<size_t> result =
+                              flyhigh->Process(scheduler, *frame->image, wanted);
+                          made = result.value_or(0);
+                          if (!result) {
+                              // Late: FlyHigh misses frames until it is done, so the first one it takes
+                              // again must not be paired with one from before the gap.
+                              warm_streak = 0;
+                          }
+                      }
+                  } catch (const vk::Exception& error) {
+          '@
+          $text = Swap-Text $text @'
+                                  error.what());
+                      flyhigh.reset();
+                      flyhigh_failed = true;
+          '@ @'
+                                  error.what());
+                      // The copies of the last generated frames can still be on their way to the GPU.
+                      scheduler.Finish();
+                      flyhigh.reset();
+                      flyhigh_failed = true;
+          '@
+          $edited[$path] = $text
+
+          # G3-1: the anti-aliasing pass is destroyed only after the GPU finished with it.
+          $path = 'renderer_vulkan/present/layer.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              pixel_format = framebuffer.pixel_format;
+              anti_alias.emplace<std::monostate>();
+
+              ReleaseRawImages();
+          '@ @'
+              pixel_format = framebuffer.pixel_format;
+
+              ReleaseRawImages();
+              // Only now: ReleaseRawImages waited for the frames that use the pass.
+              anti_alias.emplace<std::monostate>();
+          '@
+          $text = Swap-Text $text @'
+              switch (anti_alias_setting) {
+              case Settings::AntiAliasing::Fxaa:
+          '@ @'
+              if (!std::holds_alternative<std::monostate>(anti_alias)) {
+                  // Earlier frames can still use the pass that is replaced.
+                  for (const u64 tick : resource_ticks) {
+                      scheduler.Wait(tick);
+                  }
+              }
+
+              switch (anti_alias_setting) {
+              case Settings::AntiAliasing::Fxaa:
+          '@
+          $edited[$path] = $text
+
+          # G3-3: vkDeviceWaitIdle needs every queue to itself.
+          $path = 'renderer_vulkan/vk_blit_screen.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <vulkan/vulkan_core.h>
+          #include "common/settings.h"
+          '@ @'
+          #include <mutex>
+          #include <vulkan/vulkan_core.h>
+          #include "common/settings.h"
+          '@
+          $text = Swap-Text $text @'
+              present_manager.WaitPresent();
+              scheduler.Finish();
+              device.GetLogical().WaitIdle();
+          }
+          '@ @'
+              // Finish first: it lets the worker hand the last recorded frames to the present thread.
+              scheduler.Finish();
+              present_manager.WaitPresent();
+              // The present thread submits under this mutex, and no queue may be in use during the wait.
+              std::scoped_lock lock{scheduler.submit_mutex};
+              device.GetLogical().WaitIdle();
+          }
+          '@
+          $edited[$path] = $text
+
+          # G3-9: AMD takes the early return too. With it, a vertex stride that changed alone would be missed (its flags are
+          # consumed when the buffers are bound), also on Intel once G6-1 turns the dynamic vertex input on: hence the stride test.
+          $path = 'renderer_vulkan/vk_rasterizer.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              const bool amd_logic_op =
+                  driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+                  driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_PROPRIETARY;
+          '@ @'
+              // The logic op workaround below does nothing while the game has logic op off.
+              const bool amd_logic_op =
+                  regs.logic_op.enable != 0 &&
+                  (driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+                   driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_PROPRIETARY);
+          '@
+          $text = Swap-Text $text @'
+                  (flags & dynamic_state_mask).none()) [[likely]] {
+                  return;
+          '@ @'
+                  (flags & dynamic_state_mask).none() &&
+                  // Binding the vertex buffers consumed the flags of a stride that changed alone: only
+                  // UpdateVertexInput gives it to the host.
+                  !VideoCommon::VertexInputStrideChanged(
+                      input_stride_streams, input_strides,
+                      [&regs](u32 stream) { return regs.vertex_streams[stream].stride.Value(); }))
+                  [[likely]] {
+                  return;
+          '@
+          $edited[$path] = $text
+
+          # G2-1 and G2-2.
+          $path = 'buffer_cache/buffer_cache.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              ++frame_tick;
+              WriteCompletedReadDownloads();
+              if (!async_buffers_death_ring.empty()) {
+          '@ @'
+              ++frame_tick;
+              // As in TickFrame, which runs only every 8th frame: the budget is one frame's.
+              early_bytes_this_frame = 0;
+              WriteCompletedReadDownloads();
+              if (!async_buffers_death_ring.empty()) {
+          '@
+          $text = Swap-Text $text @'
+              int num_iterations = aggressive_gc ? 64 : 32;
+          '@ @'
+              int num_iterations = aggressive_gc ? 64 : 32;
+              int num_visits = 512; // Bounds the scan over buffers that stay
+          '@
+          $text = Swap-Text $text @'
+                  if (num_iterations == 0) {
+                      return true;
+                  }
+                  --num_iterations;
+                  // Below the critical threshold, buffers holding GPU-written data stay: evicting one
+          '@ @'
+                  if (num_iterations == 0 || num_visits-- == 0) {
+                      return true;
+                  }
+                  // Below the critical threshold, buffers holding GPU-written data stay: evicting one
+          '@
+          $text = Swap-Text $text @'
+                      return false;
+                  }
+                  evicted.push_back(buffer_id);
+          '@ @'
+                      return false;
+                  }
+                  // Counted here: the buffers that stay are the oldest ones and took the whole count.
+                  --num_iterations;
+                  evicted.push_back(buffer_id);
+          '@
+          $edited[$path] = $text
+
+          # G2-6: the fencing thread never waits for a download that only GPURender resolves.
+          $path = 'fence_manager.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              void ReleaseThreadFunc(std::stop_token stop_token) {
+          '@ @'
+              void ReleaseThreadFunc(std::stop_token stop_token) {
+                  // GPURender can wait for this thread, so this thread must not wait for a read download
+                  // that GPURender still has to play. It belongs to a later packet than the released fences.
+                  VideoCore::AsyncReadback::t_plays_read_downloads = true;
+          '@
+          $edited[$path] = $text
+
+          # G6-1: the old test was true for every Intel driver (VK_MAKE_API_VERSION(27, ...) overflows).
+          $path = 'vulkan_common/vulkan_device.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  const u32 version = (properties.properties.driverVersion << 3) >> 3;
+                  if ((driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS && version < VK_MAKE_API_VERSION(27, 20, 100, 0))
+                  || (driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY && properties.properties.driverVersion < NvidiaDriverVersion(580, 119, 2))) {
+          '@ @'
+                  const u32 raw = properties.properties.driverVersion;
+                  // Intel's Windows driver packs its version as (major << 14) | minor: 27.20.100.8425 is
+                  // 100.8425, 32.0.101.8425 is 101.8425.
+                  const bool old_intel =
+                      driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS && (raw >> 14) < 100;
+                  if (old_intel || (driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+                                    raw < NvidiaDriverVersion(580, 119, 2))) {
+          '@
+          $edited[$path] = $text
+
+          foreach ($path in $edited.Keys) { Save-Source $path $edited[$path] }
+          'graphics review edits applied'
+          git diff --stat | Select-Object -Last 1
+
+      - name: Apply the system fixes of the review
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+          # K2-1: the Switch 1 read throttle plans from its own tick. Hyrule Warriors keeps the old rule.
+          $path = 'core/hle/service/filesystem/fsp/fs_i_storage.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <chrono>
+          #include <thread>
+          '@ @'
+          #include <chrono>
+          #include <limits>
+          #include <thread>
+          '@
+          $text = Swap-Text $text @'
+                  next_read_tick = std::chrono::steady_clock::now() +
+                                   throttle.Delay(std::min(length, static_cast<s64>(out_bytes.size())));
+          '@ @'
+                  const auto delay = throttle.Delay(std::min(length, static_cast<s64>(out_bytes.size())));
+                  if (throttle.max_charged_bytes == std::numeric_limits<s64>::max()) {
+                      // Charged in full (Hyrule Warriors): never faster than the rate.
+                      next_read_tick = std::chrono::steady_clock::now() + delay;
+                  } else {
+                      // From the planned time: a sleep ends up to 1.5 ms late, and with small reads that was
+                      // most of the time. At most 5 ms are made up.
+                      next_read_tick = std::max(next_read_tick, now - std::chrono::milliseconds{5}) + delay;
+                  }
+          '@
+          Save-Source $path $text
+
+          # F1-1: Windows reads ahead again. F1-5: a failed read of a game file is in the log.
+          $path = 'common/fs/file.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <algorithm>
+          #include <limits>
+          #include <vector>
+          '@ @'
+          #include <algorithm>
+          #include <atomic>
+          #include <chrono>
+          #include <limits>
+          #include <vector>
+          '@
+          $text = Swap-Text $text @'
+          #ifdef _WIN32
+
+          /**
+           * Converts the file access mode and file type enums to a file access mode wide string.
+          '@ @'
+          #ifdef _WIN32
+
+          /// Logs a read that failed for another reason than the end of the file. After a drive drops out
+          /// every read fails, so this writes at most one line a second.
+          void LogReadError(const fs::path& path, u64 offset, DWORD error) {
+              static std::atomic<s64> next_line_ms{0};
+              const s64 now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count();
+              s64 next_ms = next_line_ms.load(std::memory_order_relaxed);
+              if (now_ms < next_ms || !next_line_ms.compare_exchange_strong(next_ms, now_ms + 1000,
+                                                                            std::memory_order_relaxed)) {
+                  return;
+              }
+              LOG_ERROR(Common_Filesystem, "Read at {:#x} of {} failed, Windows error {}", offset,
+                        PathToUTF8String(path), static_cast<u32>(error));
+          }
+
+          /**
+           * Converts the file access mode and file type enums to a file access mode wide string.
+          '@
+          $text = Swap-Text $text @'
+                  const HANDLE ov = CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
+                                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
+                                                    FILE_FLAG_RANDOM_ACCESS,
+                                                nullptr);
+          '@ @'
+                  // Without FILE_FLAG_RANDOM_ACCESS, which turns the read-ahead of Windows off.
+                  const HANDLE ov = CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
+                                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+          '@
+          $text = Swap-Text $text @'
+                                      if (GetLastError() == ERROR_HANDLE_EOF) {
+                                          total_read += bytes_read;
+                                      }
+                                      break;
+                                  }
+                              } else {
+                                  if (err == ERROR_HANDLE_EOF) {
+                                      total_read += bytes_read;
+                                  }
+                                  break;
+          '@ @'
+                                      const DWORD wait_err = GetLastError();
+                                      if (wait_err == ERROR_HANDLE_EOF) {
+                                          total_read += bytes_read;
+                                      } else {
+                                          LogReadError(file_path, current_offset, wait_err);
+                                      }
+                                      break;
+                                  }
+                              } else {
+                                  if (err == ERROR_HANDLE_EOF) {
+                                      total_read += bytes_read;
+                                  } else {
+                                      LogReadError(file_path, current_offset, err);
+                                  }
+                                  break;
+          '@
+          $text = Swap-Text $text @'
+                  if (!ReadFile(handle, data.data() + total_read, to_read, &bytes_read, &overlapped)) {
+                      if (GetLastError() == ERROR_HANDLE_EOF) {
+                          total_read += bytes_read;
+                      }
+                      break;
+          '@ @'
+                  if (!ReadFile(handle, data.data() + total_read, to_read, &bytes_read, &overlapped)) {
+                      const DWORD err = GetLastError();
+                      if (err == ERROR_HANDLE_EOF) {
+                          total_read += bytes_read;
+                      } else {
+                          LogReadError(file_path, current_offset, err);
+                      }
+                      break;
+          '@
+          Save-Source $path $text
+
+          # F1-7: the layout pass of a game start needs only the module headers. A parameter of its own, because
+          # tests\core\nso_loader.cpp calls LoadModule without load_into_process to check damaged segments.
+          $path = 'core/loader/nso.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              static std::optional<VAddr> LoadModule(Kernel::KProcess& process, Core::System& system,
+          '@ @'
+              /// layout_only: only the end address is wanted. Without patches it comes from the header, and
+              /// the segments are neither read nor checked.
+              static std::optional<VAddr> LoadModule(Kernel::KProcess& process, Core::System& system,
+          '@
+          $text = Swap-Text $text @'
+                                                     s32 patch_index = -1);
+          '@ @'
+                                                     s32 patch_index = -1, bool layout_only = false);
+          '@
+          Save-Source $path $text
+
+          $path = 'core/loader/nso.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text 'std::vector<Core::NCE::Patcher>* patches, s32 patch_index) {' 'std::vector<Core::NCE::Patcher>* patches, s32 patch_index, bool layout_only) {'
+          $text = Swap-Text $text @'
+                            image_extent);
+                  return std::nullopt;
+              }
+              // Build program image directly in codeset memory :)
+          '@ @'
+                            image_extent);
+                  return std::nullopt;
+              }
+              // The size that the image gets below. Reading and decompressing every module only for its
+              // size doubled that part of a game start.
+              if (layout_only && !load_into_process && patches == nullptr) {
+                  return load_base + aligned_extent;
+              }
+              // Build program image directly in codeset memory :)
+          '@
+          Save-Source $path $text
+
+          $path = 'core/loader/deconstructed_rom_directory.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                      patch_ctx.GetPatchers(), patch_ctx.GetLastIndex());
+          '@ @'
+                      patch_ctx.GetPatchers(), patch_ctx.GetLastIndex(), true);
+          '@
+          Save-Source $path $text
+
+          # F1-10: installing a mod from the game's own load folder no longer deletes it.
+          $path = 'frontend_common/mod_manager.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <filesystem>
+          #include <fmt/format.h>
+          '@ @'
+          #include <filesystem>
+          #include <system_error>
+          #include <fmt/format.h>
+          '@
+          $text = Swap-Text $text @'
+              // pre-emptively remove any existing mod here
+              std::filesystem::remove_all(mod_dir);
+          '@ @'
+              // The source can be the installed mod itself, or lie inside it: removing the target first
+              // would delete it.
+              std::error_code ec;
+              if (std::filesystem::equivalent(path, mod_dir, ec)) {
+                  return Success; // already in place
+              }
+              for (auto parent = std::filesystem::absolute(path, ec).parent_path();
+                   !parent.empty() && parent != parent.root_path(); parent = parent.parent_path()) {
+                  if (std::filesystem::equivalent(parent, mod_dir, ec)) {
+                      LOG_ERROR(Frontend, "Mod source {} is inside its target", path.string());
+                      return Failed;
+                  }
+              }
+
+              // pre-emptively remove any existing mod here
+              std::filesystem::remove_all(mod_dir, ec);
+          '@
+          Save-Source $path $text
+
+          $path = 'qt_common/util/mod.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                      if (new_path != std_path) {
+                          fs::remove_all(new_path);
+                          fs::rename(std_path, new_path);
+          '@ @'
+                      if (new_path != std_path) {
+                          // A name that differs only in upper and lower case is the same folder on Windows.
+                          std::error_code ec;
+                          if (!fs::equivalent(std_path, new_path, ec)) {
+                              fs::remove_all(new_path);
+                          }
+                          fs::rename(std_path, new_path);
+          '@
+          Save-Source $path $text
+
+          # R2-5: a data import unpacks beside the folder first. It used to empty the folder (the saves) before the zip was opened.
+          $path = 'qt_common/util/content.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <atomic>
+          #include <memory>
+          #include <utility>
+          '@ @'
+          #include <atomic>
+          #include <filesystem>
+          #include <memory>
+          #include <system_error>
+          #include <utility>
+          '@
+          $text = Swap-Text $text @'
+                  [data_dir, user_id, zip_dump_location, dir](const QtProgressCallback& report_progress) {
+                      if (!report_progress(0, 0)) {
+                          return false;
+                      }
+                      FrontendCommon::DataManager::ClearDir(data_dir, user_id);
+                      return report_progress(0, 0) &&
+                             !Compress::extractDir(zip_dump_location, QString::fromStdString(dir),
+                                                   report_progress)
+                                  .empty();
+                  },
+          '@ @'
+                  [zip_dump_location, dir](const QtProgressCallback& report_progress) {
+                      if (!report_progress(0, 0)) {
+                          return false;
+                      }
+                      // Unpacked beside the folder and swapped in at the end: a bad zip or a cancel leaves
+                      // the old data alone.
+                      std::filesystem::path target{dir};
+                      if (!target.has_filename()) {
+                          target = target.parent_path();
+                      }
+                      std::filesystem::path unpacked{target};
+                      unpacked += ".import";
+                      std::filesystem::path previous{target};
+                      previous += ".previous";
+
+                      std::error_code ec;
+                      std::filesystem::remove_all(unpacked, ec);
+                      std::filesystem::create_directories(unpacked, ec);
+                      if (Compress::extractDir(zip_dump_location, QString::fromStdString(unpacked.string()),
+                                               report_progress)
+                              .empty() ||
+                          !report_progress(0, 0)) {
+                          std::filesystem::remove_all(unpacked, ec);
+                          return false;
+                      }
+
+                      std::filesystem::remove_all(previous, ec);
+                      std::filesystem::rename(target, previous, ec);
+                      if (ec) {
+                          std::filesystem::remove_all(unpacked, ec);
+                          return false;
+                      }
+                      std::filesystem::rename(unpacked, target, ec);
+                      if (ec) {
+                          std::filesystem::rename(previous, target, ec);
+                          return false;
+                      }
+                      std::filesystem::remove_all(previous, ec);
+                      return true;
+                  },
+          '@
+          Save-Source $path $text
+          # Our save states: a load sets the guest time back, but the system's steady clock kept its old maximum and stood still.
+          $path = 'core/hle/service/psc/time/clocks/standard_steady_clock_core.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              s64 m_cached_time_point{};
+          '@ @'
+              s64 m_cached_time_point{};
+              /// CoreTiming's guest time offset at the last read of the clock.
+              s64 m_guest_time_offset{};
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/psc/time/clocks/standard_steady_clock_core.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              std::scoped_lock l{m_mutex};
+              auto ticks{static_cast<s64>(m_system.CoreTiming().GetClockTicks())};
+          '@ @'
+              std::scoped_lock l{m_mutex};
+              // A loaded save state sets the guest time, also to an earlier one: the time before the load is
+              // then no lower limit any more.
+              const s64 guest_time_offset = m_system.CoreTiming().GetGuestTimeOffset().count();
+              if (guest_time_offset != m_guest_time_offset) {
+                  m_guest_time_offset = guest_time_offset;
+                  m_cached_time_point = 0;
+              }
+              auto ticks{static_cast<s64>(m_system.CoreTiming().GetClockTicks())};
+          '@
+          Save-Source $path $text
+          # U1-1: a pause no longer blocks the window while a game loads or stops.
+          $path = 'qt_common/render/emu_thread.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                      m_should_run = should_run;
+                      m_should_run_cv.notify_one();
+                  }
+
+                  // Wait until paused, if pausing.
+                  if (!should_run) {
+                      m_stopped.Wait();
+                  }
+              }
+          '@ @'
+                      m_should_run = should_run;
+                      m_should_run_cv.notify_one();
+
+                      // run() signals m_stopped only where its loop goes from running to paused. Before the
+                      // loop, when paused already, and after a stop there is nothing to wait for.
+                      if (should_run || !m_in_loop || m_paused || m_stop_source.stop_requested()) {
+                          return;
+                      }
+                  }
+
+                  // Wait until paused. A stop can end the loop before it gets there.
+                  while (!m_stopped.SleepFor(std::chrono::milliseconds{50}) &&
+                         !m_stop_source.stop_requested()) {
+                  }
+              }
+          '@
+          $text = Swap-Text $text @'
+              bool m_should_run{true};
+          '@ @'
+              bool m_should_run{true};
+              /// Under m_should_run_mutex: run() has reached its loop, and the loop has paused the system.
+              bool m_in_loop{false};
+              bool m_paused{false};
+          '@
+          $text = Swap-Text $text @'
+          #include <optional>
+
+          #include <QThread>
+          '@ @'
+          #include <chrono>
+          #include <optional>
+
+          #include <QThread>
+          '@
+          Save-Source $path $text
+
+          $path = 'qt_common/render/emu_thread.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              while (!stop_token.stop_requested()) {
+                  std::unique_lock lk{m_should_run_mutex};
+                  if (m_should_run) {
+                      QtCommon::system->Run();
+          '@ @'
+              {
+                  // From here on SetRunning(false) waits for the pause below.
+                  std::scoped_lock lk{m_should_run_mutex};
+                  m_in_loop = true;
+              }
+
+              while (!stop_token.stop_requested()) {
+                  std::unique_lock lk{m_should_run_mutex};
+                  if (m_should_run) {
+                      m_paused = false;
+                      QtCommon::system->Run();
+          '@
+          $text = Swap-Text $text @'
+                      QtCommon::system->Pause();
+                      m_stopped.Set();
+          '@ @'
+                      QtCommon::system->Pause();
+                      m_paused = true;
+                      m_stopped.Set();
+          '@
+          Save-Source $path $text
+
+          $path = 'lichii/main_window.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  if (QtCommon::emu_thread->IsRunning() &&
+                      (state & (Qt::ApplicationHidden | Qt::ApplicationInactive))) {
+          '@ @'
+                  // Not while a game stops: a paused game could not end by itself.
+                  if (QtCommon::emu_thread->IsRunning() && !QtCommon::system->IsShuttingDown() &&
+                      (state & (Qt::ApplicationHidden | Qt::ApplicationInactive))) {
+          '@
+          Save-Source $path $text
+
+          # C1-7: a dead or missing audio output no longer stops the game.
+          $path = 'audio_core/sink/sink_stream.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <span>
+          #include <vector>
+          '@ @'
+          #include <span>
+          #include <thread>
+          #include <vector>
+          '@
+          $text = Swap-Text $text @'
+              if (type == StreamType::In)
+                  return;
+
+              constexpr s32 min
+          '@ @'
+              // A dead render stream has no callback that empties the queue.
+              if (type == StreamType::In || (type == StreamType::Render && !IsReady()))
+                  return;
+
+              constexpr s32 min
+          '@
+          $text = Swap-Text $text @'
+          void SinkStream::WaitFreeSpace(std::stop_token stop_token) {
+              constexpr u32 extra_blocks = 4;
+          '@ @'
+          void SinkStream::WaitFreeSpace(std::stop_token stop_token) {
+              if (!IsReady()) {
+                  // No host callback sets the pace: keep about that of one block.
+                  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                  return;
+              }
+
+              constexpr u32 extra_blocks = 4;
+          '@
+          $text = Swap-Text $text @'
+                  release_cv.wait(lk, stop_token, can_continue);
+          '@ @'
+                  // In steps: nothing wakes this when the host stream dies.
+                  while (!can_continue() && IsReady() && !stop_token.stop_requested() &&
+                         !system.IsShuttingDown()) {
+                      release_cv.wait_for(lk, stop_token, std::chrono::milliseconds(100), can_continue);
+                  }
+          '@
+          Save-Source $path $text
+
+          $null_stream = @'
+              if ((type == StreamType::Render || type == StreamType::Out) && !stream->IsReady()) {
+                  // Without an open device nothing would play the queue, and the game would wait for it.
+                  LOG_WARNING(Audio_Sink, "No host output, playing into nothing");
+                  stream = std::make_unique<NullSinkStreamImpl>(system, type);
+                  stream->SetSystemChannels(system_channels);
+              }
+              stream->SetDeviceVolume(device_volume);
+
+          '@
+          $path = 'audio_core/sink/cubeb_sink.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "audio_core/sink/cubeb_sink.h"
+          '@ @'
+          #include "audio_core/sink/cubeb_sink.h"
+          #include "audio_core/sink/null_sink.h"
+          '@
+          $text = Swap-Text $text "    stream->SetDeviceVolume(device_volume);`n`n    return stream.get();`n" ($null_stream + "`n    return stream.get();`n")
+          Save-Source $path $text
+
+          $path = 'audio_core/sink/sdl3_sink.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "audio_core/common/common.h"
+          #include "audio_core/sink/sdl3_sink.h"
+          '@ @'
+          #include "audio_core/common/common.h"
+          #include "audio_core/sink/null_sink.h"
+          #include "audio_core/sink/sdl3_sink.h"
+          '@
+          $text = Swap-Text $text "    stream->SetDeviceVolume(device_volume);`n    return stream.get();`n" ($null_stream + "    return stream.get();`n")
+          Save-Source $path $text
+
+          # K1-1: the vsync event set has a lock of its own.
+          $path = 'core/hle/service/vi/conductor.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include <memory>
+          #include "common/container/unordered_map.h"
+          '@ @'
+          #include <memory>
+          #include <mutex>
+          #include "common/container/unordered_map.h"
+          '@
+          $text = Swap-Text $text @'
+              ::Common::unordered_map<u64, VsyncManager> m_vsync_managers;
+          '@ @'
+              /// Guards the events in m_vsync_managers: services link and unlink them while the vsync thread
+              /// signals them. Taken after Container's lock and before the scheduler lock.
+              std::mutex m_vsync_lock;
+              ::Common::unordered_map<u64, VsyncManager> m_vsync_managers;
+          '@
+          Save-Source $path $text
+
+          $path = 'core/hle/service/vi/conductor.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          void Conductor::LinkVsyncEvent(u64 display_id, Event* event) {
+          '@ @'
+          void Conductor::LinkVsyncEvent(u64 display_id, Event* event) {
+              std::scoped_lock lk{m_vsync_lock};
+          '@
+          $text = Swap-Text $text @'
+          void Conductor::UnlinkVsyncEvent(u64 display_id, Event* event) {
+          '@ @'
+          void Conductor::UnlinkVsyncEvent(u64 display_id, Event* event) {
+              std::scoped_lock lk{m_vsync_lock};
+          '@
+          $text = Swap-Text $text @'
+                  manager.SignalVsync(m_system.Kernel());
+          '@ @'
+                  // Not round the composition, which takes Container's lock.
+                  std::scoped_lock lk{m_vsync_lock};
+                  manager.SignalVsync(m_system.Kernel());
+          '@
+          Save-Source $path $text
+
+          # D1-1 and D1-2 part 1: a 64-bit vector operation no longer computes with zero upper lanes.
+          $path = 'dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              const IR::U128 operand1 = V(datasize, Vn);
+              const IR::U128 operand2 = V(datasize, Vm);
+              IR::U128 result = ir.FPVectorDiv(esize, operand1, operand2);
+          '@ @'
+              IR::U128 operand1 = V(datasize, Vn);
+              IR::U128 operand2 = V(datasize, Vm);
+              if (datasize == 64) {
+                  // The upper lanes would be 0/0 = NaN, which takes the slow NaN path every time.
+                  operand1 = ir.VectorInterleaveLower(64, operand1, operand1);
+                  operand2 = ir.VectorInterleaveLower(64, operand2, operand2);
+              }
+              IR::U128 result = ir.FPVectorDiv(esize, operand1, operand2);
+          '@
+          Save-Source $path $text
+
+          $path = 'dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              const size_t esize = sz ? 64 : 32;
+
+              const IR::U128 operand = V(datasize, Vn);
+              const IR::U128 result = ir.FPVectorRSqrtEstimate(esize, operand);
+          '@ @'
+              const size_t esize = sz ? 64 : 32;
+
+              IR::U128 operand = V(datasize, Vn);
+              if (datasize == 64) {
+                  // Zero upper lanes would take the slow C++ path every time.
+                  operand = ir.VectorInterleaveLower(64, operand, operand);
+              }
+              const IR::U128 result = ir.FPVectorRSqrtEstimate(esize, operand);
+          '@
+          Save-Source $path $text
+
+          # H1-1: a rumble that the 15 ms filter drops is no duplicate, and a held rumble goes on after 2 s.
+          $path = 'hid_core/frontend/emulated_controller.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              // Skip duplicated vibrations
+              if (last_vibration_value[index] == vibration) {
+                  return Settings::values.vibration_enabled.GetValue();
+              }
+
+              last_vibration_value[index] = vibration;
+          '@ @'
+              const auto now = std::chrono::steady_clock::now();
+              const bool is_zero = vibration.low_amplitude == 0.0f && vibration.high_amplitude == 0.0f;
+
+              // Skip duplicated vibrations. The SDL driver lets a rumble end after 2 s, so a value that the
+              // game keeps sending goes out again each second.
+              if (last_vibration_value[index] == vibration &&
+                  (is_zero || now - last_vibration_timepoint[index] < std::chrono::seconds{1})) {
+                  return Settings::values.vibration_enabled.GetValue();
+              }
+
+              const VibrationValue previous_value = last_vibration_value[index];
+              last_vibration_value[index] = vibration;
+          '@
+          $text = Swap-Text $text @'
+                  using std::chrono::milliseconds;
+                  using std::chrono::steady_clock;
+
+                  const auto now = steady_clock::now();
+
+                  // Filter out non-zero vibrations that are within 15ms of each other.
+                  if ((vibration.low_amplitude != 0.0f || vibration.high_amplitude != 0.0f) &&
+                      duration_cast<milliseconds>(now - last_vibration_timepoint[index]) < milliseconds(15)) {
+                      return false;
+                  }
+
+                  last_vibration_timepoint[index] = now;
+              }
+          '@ @'
+                  using std::chrono::milliseconds;
+
+                  // Filter out non-zero vibrations that are within 15ms of each other.
+                  if (!is_zero &&
+                      duration_cast<milliseconds>(now - last_vibration_timepoint[index]) < milliseconds(15)) {
+                      // Not played: the next one with this value is no duplicate.
+                      last_vibration_value[index] = previous_value;
+                      return false;
+                  }
+              }
+
+              last_vibration_timepoint[index] = now;
+          '@
+          Save-Source $path $text
+
+          # G5-3 and G5-4, only together: without the first, "mov rX, 2" would give 0.
+          $path = 'video_core/macro.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text '        if (opcode.immediate > 2) {' '        if (opcode.immediate > 1) {' 2
+          $text = Swap-Text $text @'
+              // Track get register for zero registers and mark it as no-op
+              optimizer.zero_reg_skip = true;
+          '@ @'
+              // Off: an ALU operation with r0 as a source used what the instruction before had left in the
+              // host register. Compile_GetRegister gives 0 for r0.
+              optimizer.zero_reg_skip = false;
+          '@
+          $text = Swap-Text $text @'
+              // SMO tends to emit a lot of unnecessary method moves, we can mitigate this by only emitting
+              // one if our register isn't "dirty"
+              optimizer.optimize_for_method_move = true;
+          '@ @'
+              // SMO tends to emit a lot of unnecessary method moves, we can mitigate this by only emitting
+              // one if our register isn't "dirty"
+              // Off: it dropped a move whose register the next instruction reads, or before a branch.
+              optimizer.optimize_for_method_move = false;
+          '@
+          Save-Source $path $text
+          'review system edits applied'
+          git diff --stat | Select-Object -Last 1
+
       - name: Exclude build directories from Windows Defender
         shell: pwsh
         run: |
@@ -2083,11 +3177,11 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-v6g-v1-
             base650-v6f-v1-
             base650-v6e-v1-
             base650-v6d-v1-
             base650-v6c-v1-
-            base650-v6b-v1-
             base650-v6-v1-
             base650-v5-v1-
             base650-
