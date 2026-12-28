@@ -96,7 +96,12 @@ jobs:
           56c7c34081894eccb321f0718b07ee4d17319fba88d1c2f5af5ccfda3162cc92  3724.diff
           EOF
           for n in $PICKS; do
-            curl -fsSL --retry 3 -o "$dir/$n.diff" "https://github.com/zortos293/Lichii/pull/$n.diff"
+            url="https://github.com/zortos293/Lichii/pull/$n.diff"
+            if [ "$n" = 1798 ]; then
+              # Still open, and its .diff changes with each merge: the version of 21 December.
+              url=https://github.com/zortos293/Lichii/compare/0d1788a1fb18a1be60d6fd11fa5817e285fe863b...0a41d0a3a5b41b09ae80b8f8804aac981899e379.diff
+            fi
+            curl -fsSL --retry 3 -o "$dir/$n.diff" "$url"
             (cd "$dir" && grep "  $n.diff$" sums | sha256sum -c -)
             skip=()
             if [ "$n" = 3724 ]; then
