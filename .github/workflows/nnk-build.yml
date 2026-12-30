@@ -8435,7 +8435,6 @@ jobs:
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
             base650-v6m-v1-
-            base650-v6h-v1-
             base650-v6g-v1-
             base650-v6f-v1-
             base650-v6e-v1-
