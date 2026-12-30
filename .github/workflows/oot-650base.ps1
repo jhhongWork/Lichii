@@ -4,6 +4,7 @@
 # 2. The picture beside the item page of the pause menu is not dropped by the texture cache's collector (#2056).
 # 3. The grass motion takes only the programs that read the pool alone, with three corners or six for four triangles.
 # 4. The motion of every skinned mesh drawn like Link's body, not of the body alone.
+# 5. FSR 4 on Intel graphics through fsr4-vk. 6. No motion for single grass blades.
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -604,3 +605,408 @@ $text = Swap-Text $text @'
 '@
 Save-Source $path $text
 'Ocarina: steady FSR 4, kept menu picture, exact grass programs, motion of all skinned meshes'
+
+# ---- 5. FSR 4 on Intel graphics, through fsr4-vk (github.com/Astyyyyy/fsr4-vk), whose library this build brings
+$path = 'video_core/fsr4_support.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    u32 device_id;
+    bool radv;
+'@ @'
+    u32 device_id;
+    bool radv;
+    /// Intel's own driver on Windows, where this build brings the port's library.
+    bool intel_windows;
+'@
+$text = Swap-Text $text @'
+    if (!IsFsr4PortGpu(device.vendor_id, device.device_id, device.radv,
+                       device.mixed_dot4_accelerated)) {
+'@ @'
+    if (device.intel_windows) {
+        if (!device.mixed_dot4_accelerated) {
+            return {std::nullopt, "no accelerated mixed 4x8-bit dot products"};
+        }
+    } else if (!IsFsr4PortGpu(device.vendor_id, device.device_id, device.radv,
+                              device.mixed_dot4_accelerated)) {
+'@
+Save-Source $path $text
+
+$path = 'video_core/vulkan_common/ffx_files.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+/// Where the port is: in the package's lib folder (<exe dir>/../lib), else in Folder() for builds
+/// without it. Empty when in neither.
+[[nodiscard]] std::filesystem::path PortLibrary();
+#endif
+'@ @'
+/// Where the port is: in the package's lib folder (<exe dir>/../lib), else in Folder() for builds
+/// without it. Empty when in neither.
+[[nodiscard]] std::filesystem::path PortLibrary();
+#elif defined(_WIN32)
+/// The same port for Intel graphics, under a name of its own: AMD's file has the port's.
+inline constexpr std::string_view PORT_LIBRARY = "fsr4-vk.dll";
+
+/// The port beside the program, or empty when it isn't there.
+[[nodiscard]] std::filesystem::path PortLibrary();
+#endif
+'@
+Save-Source $path $text
+
+$path = 'video_core/vulkan_common/ffx_runtime.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+[[nodiscard]] std::shared_ptr<const Api> Acquire();
+'@ @'
+[[nodiscard]] std::shared_ptr<const Api> Acquire();
+
+/// The fsr4-vk port (PortLibrary), or null when it isn't there or doesn't load. On Windows it stays
+/// loaded once it is.
+#ifdef _WIN32
+[[nodiscard]] std::shared_ptr<const Api> AcquirePort();
+#else
+[[nodiscard]] inline std::shared_ptr<const Api> AcquirePort() {
+    return Acquire();
+}
+#endif
+'@
+Save-Source $path $text
+
+$path = 'video_core/vulkan_common/ffx_runtime.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#else
+
+bool IsSignedByAmd(const std::filesystem::path&) {
+    return false;
+}
+'@ @'
+std::filesystem::path PortLibrary() {
+    static const std::filesystem::path file = [] {
+        std::wstring program(32768, L'\0');
+        program.resize(GetModuleFileNameW(nullptr, program.data(),
+                                          static_cast<DWORD>(program.size())));
+        return std::filesystem::path{program}.parent_path() / PORT_LIBRARY;
+    }();
+    std::error_code ec;
+    return std::filesystem::is_regular_file(file, ec) ? file : std::filesystem::path{};
+}
+
+std::shared_ptr<const Api> AcquirePort() {
+    static const std::shared_ptr<const Api> port = []() -> std::shared_ptr<const Api> {
+        const std::filesystem::path path = PortLibrary();
+        if (path.empty()) {
+            LOG_INFO(Render_Vulkan, "FSR 4: {} is not beside the program", PORT_LIBRARY);
+            return nullptr;
+        }
+        const HMODULE module =
+            LoadLibraryExW(path.c_str(), nullptr,
+                           LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!module) {
+            LOG_WARNING(Render_Vulkan, "FSR 4: {} doesn't load (error {})", PORT_LIBRARY,
+                        GetLastError());
+            return nullptr;
+        }
+        auto api = std::make_shared<Api>();
+        api->create_context =
+            reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(module, "ffxCreateContext"));
+        api->destroy_context =
+            reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(module, "ffxDestroyContext"));
+        api->query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(module, "ffxQuery"));
+        api->dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(module, "ffxDispatch"));
+        if (!api->create_context || !api->destroy_context || !api->query || !api->dispatch) {
+            LOG_WARNING(Render_Vulkan, "FSR 4: {} lacks the FFX API exports", PORT_LIBRARY);
+            return nullptr;
+        }
+        LOG_INFO(Render_Vulkan, "FSR 4: loaded the fsr4-vk community Vulkan port, {}",
+                 PORT_LIBRARY);
+        return api;
+    }();
+    return port;
+}
+
+#else
+
+bool IsSignedByAmd(const std::filesystem::path&) {
+    return false;
+}
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_fsr4_upscaler.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    MemoryAllocator& memory_allocator;
+    std::shared_ptr<const FfxRuntime::Api> api;
+'@ @'
+    MemoryAllocator& memory_allocator;
+    bool port; ///< fsr4-vk rather than AMD's runtime
+    std::shared_ptr<const FfxRuntime::Api> api;
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_fsr4_upscaler.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#if defined(__linux__) && !defined(__ANDROID__)
+/// The fsr4-vk model CheckFsr4Port picked for the device's enabled features. fsr4-vk would pick
+/// by what the GPU supports, which can include features this device doesn't enable.
+std::optional<Provider> FindFsr4(const FfxRuntime::Api& api, const Device& device) {
+'@ @'
+/// Whether FSR 4 runs through fsr4-vk here: always on Linux, on Windows with Intel's driver.
+bool UsesPort([[maybe_unused]] const Device& device) {
+#if defined(_WIN32)
+    return device.GetDriverID() == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+#elif defined(__linux__) && !defined(__ANDROID__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+/// The fsr4-vk model CheckFsr4Port picked for the device's enabled features. fsr4-vk would pick
+/// by what the GPU supports, which can include features this device doesn't enable.
+std::optional<Provider> FindFsr4Port(const FfxRuntime::Api& api, const Device& device) {
+'@
+$text = Swap-Text $text @'
+    LOG_WARNING(Render_Vulkan, "FSR 4: fsr4-vk lacks its{} model; using FSR 3.1", suffix);
+    return std::nullopt;
+}
+#else
+/// The newest
+'@ @'
+    LOG_WARNING(Render_Vulkan, "FSR 4: fsr4-vk lacks its{} model; using FSR 3.1", suffix);
+    return std::nullopt;
+}
+
+/// The newest
+'@
+$text = Swap-Text $text @'
+             offered, fsr4 ? "" : " (no FSR 4; using FSR 3.1)");
+    return fsr4;
+}
+#endif
+} // Anonymous namespace
+'@ @'
+             offered, fsr4 ? "" : " (no FSR 4; using FSR 3.1)");
+    return fsr4;
+}
+} // Anonymous namespace
+'@
+$text = Swap-Text $text @'
+bool Fsr4Upscaler::IsWanted(const Device& device) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (!Settings::values.amd_fsr4.GetValue()) {
+        return false;
+    }
+    const VideoCommon::Fsr4PortSupport support =
+'@ @'
+bool Fsr4Upscaler::IsWanted(const Device& device) {
+    if (!Settings::values.amd_fsr4.GetValue()) {
+        return false;
+    }
+    if (!UsesPort(device)) {
+        return device.GetDriverID() == VK_DRIVER_ID_AMD_PROPRIETARY;
+    }
+#ifdef _WIN32
+    if (FfxRuntime::PortLibrary().empty()) {
+        return false;
+    }
+#endif
+    const VideoCommon::Fsr4PortSupport support =
+'@
+$text = Swap-Text $text @'
+    return support.model.has_value();
+#else
+    return Settings::values.amd_fsr4.GetValue() &&
+           device.GetDriverID() == VK_DRIVER_ID_AMD_PROPRIETARY;
+#endif
+}
+'@ @'
+    return support.model.has_value();
+}
+'@
+$text = Swap-Text $text @'
+      api{FfxRuntime::Acquire()} {
+    const auto provider = api ? FindFsr4(*api, device) : std::nullopt;
+'@ @'
+      port{UsesPort(device_)}, api{port ? FfxRuntime::AcquirePort() : FfxRuntime::Acquire()} {
+    const auto provider = !api   ? std::nullopt
+                          : port ? FindFsr4Port(*api, device)
+                                 : FindFsr4(*api, device);
+'@
+$text = Swap-Text $text @'
+    ffxCreateBackendVKDesc backend{};
+#if defined(__linux__)
+    // The pinned
+'@ @'
+    ffxCreateBackendVKDesc backend{};
+    // The pinned
+'@
+$text = Swap-Text $text @'
+    backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED;
+#else
+    backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+#endif
+'@ @'
+    backend.header.type = port ? FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED
+                               : FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+'@
+$text = Swap-Text $text @'
+#if defined(__linux__) && !defined(__ANDROID__)
+    LOG_INFO(Render_Vulkan, "FSR 4: fsr4-vk {} context {}x{} -> {}x{}", provider_name,
+             render_size.width, render_size.height, upscale_size.width, upscale_size.height);
+#else
+    LOG_INFO(Render_Vulkan, "FSR 4: AMD FSR {} context {}x{} -> {}x{}", provider_name,
+             render_size.width, render_size.height, upscale_size.width, upscale_size.height);
+#endif
+'@ @'
+    LOG_INFO(Render_Vulkan, "FSR 4: {} {} context {}x{} -> {}x{}", port ? "fsr4-vk" : "AMD FSR",
+             provider_name, render_size.width, render_size.height, upscale_size.width,
+             upscale_size.height);
+'@
+Save-Source $path $text
+
+$path = 'video_core/vulkan_common/vulkan_device.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include "video_core/vulkan_common/vma.h"
+'@ @'
+#include "video_core/vulkan_common/ffx_files.h"
+#include "video_core/vulkan_common/vma.h"
+'@
+$text = Swap-Text $text @'
+#if defined(__linux__) && !defined(__ANDROID__)
+    return WantsAmdFsr4(driver_id);
+#else
+    return false;
+#endif
+}
+'@ @'
+#if defined(__linux__) && !defined(__ANDROID__)
+    return WantsAmdFsr4(driver_id);
+#elif defined(_WIN32)
+    // Intel graphics, only for the game it draws (Ocarina of Time) and with the port's library.
+    return driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS &&
+           Settings::values.amd_fsr4.GetValue() && Settings::values.ocarina_fsr.GetValue() &&
+           !FfxRuntime::PortLibrary().empty();
+#else
+    return false;
+#endif
+}
+'@
+$text = Swap-Text $text @'
+    if (host_float16_supported || (device_float16 && WantsAmdFsr4(driver_id))) {
+'@ @'
+    if (host_float16_supported ||
+        (device_float16 && (WantsAmdFsr4(driver_id) || WantsFsr4Port(driver_id)))) {
+'@
+$text = Swap-Text $text @'
+        .radv = properties.driver.driverID == VK_DRIVER_ID_MESA_RADV,
+'@ @'
+        .radv = properties.driver.driverID == VK_DRIVER_ID_MESA_RADV,
+        .intel_windows = properties.driver.driverID == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS,
+'@
+# Only the FP8 network converts matrices, and it needs FP8 on the device.
+$text = Swap-Text $text @'
+        (!fsr4_port || !extensions.cooperative_matrix ||
+'@ @'
+        (!fsr4_port || !extensions.shader_float8 || !extensions.cooperative_matrix ||
+'@
+Save-Source $path $text
+
+# The setting shows for Intel graphics too when the library is there. Its presence says nothing about their speed.
+$path = 'qt_common/util/vk.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include "video_core/fsr4_support.h"
+'@ @'
+#include "video_core/fsr4_support.h"
+#include "video_core/vulkan_common/ffx_files.h"
+'@
+$text = Swap-Text $text @'
+#else
+        const bool fsr4_capable = VideoCommon::IsFsr4CapableGpu(
+            properties.properties.vendorID, driverID == VK_DRIVER_ID_AMD_PROPRIETARY, name);
+#endif
+'@ @'
+#else
+        bool fsr4_capable = VideoCommon::IsFsr4CapableGpu(
+            properties.properties.vendorID, driverID == VK_DRIVER_ID_AMD_PROPRIETARY, name);
+#ifdef _WIN32
+        fsr4_capable = fsr4_capable || (driverID == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS &&
+                                        !FfxRuntime::PortLibrary().empty());
+#endif
+#endif
+'@
+Save-Source $path $text
+
+$path = 'lichii/spotlight/settings_page.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    if (fsr4_capable || high.match(gpu_name).hasMatch()) {
+'@ @'
+    const bool fast_with_fsr4 = fsr4_capable && !gpu_name.contains(QStringLiteral("Intel"));
+    if (fast_with_fsr4 || high.match(gpu_name).hasMatch()) {
+'@
+Save-Source $path $text
+
+$path = 'lichii/configuration/amd_fsr4_panel.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+            .arg(version, PathText(FfxRuntime::Folder()));
+'@ @'
+            .arg(version, PathText(FfxRuntime::Folder())) +
+        (FfxRuntime::PortLibrary().empty()
+             ? QString{}
+             : QString{QStringLiteral("\n") + Tr("Intel graphics use fsr4-vk instead, the community Vulkan "
+                                         "port of FSR 4 that came with this build.")});
+'@
+Save-Source $path $text
+
+$path = 'lichii/configuration/configure_per_game.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+                          tr("XeSS on Intel graphics, FSR 4 on supported AMD graphics, "
+                             "otherwise FSR 3.1")),
+'@ @'
+                          tr("FSR 4 on supported AMD and Intel graphics, XeSS on Intel graphics "
+                             "without it, otherwise FSR 3.1")),
+'@
+Save-Source $path $text
+
+$path = 'qt_common/config/shared_translation.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+              "Works on any supported Vulkan GPU.\nIntel graphics on Windows: Intel XeSS, when "
+              "Intel's libxess.dll is in the user folder's xess folder. AMD graphics: FSR 4, when "
+              "it is turned on and can run. Otherwise: FSR 3.1.\nNVIDIA DLSS takes precedence when "
+'@ @'
+              "Works on any supported Vulkan GPU.\nAMD graphics, and Intel graphics on Windows: "
+              "FSR 4, when it is turned on and can run. Intel graphics without it: Intel XeSS, when "
+              "Intel's libxess.dll is in the user folder's xess folder. "
+              "Otherwise: FSR 3.1.\nNVIDIA DLSS takes precedence when "
+'@
+Save-Source $path $text
+
+# ---- 6. the grass keeps the camera's motion: with a motion for each blade it flickered over a wider area (XeSS, Arc 140V)
+$path = 'video_core/ocarina_turf.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+/// EDEN_OOT_TURF: "off" leaves the grass out, "on" also covers FSR 4, "show" gives every pixel
+/// drawn one fixed motion, and a number is the distance the blades are covered to.
+struct OcarinaTurfSwitch {
+    bool off{};
+'@ @'
+/// EDEN_OOT_TURF: without it the grass is left out. "on" gives each blade its motion, also with
+/// FSR 4, "show" gives every pixel drawn one fixed motion, and a number is the distance the blades
+/// are covered to.
+struct OcarinaTurfSwitch {
+    bool off{true};
+'@
+$text = Swap-Text $text @'
+        result.off = text == "off" || text == "0";
+'@ @'
+        result.off = text.empty() || text == "off" || text == "0";
+'@
+Save-Source $path $text
+'Ocarina: FSR 4 on Intel graphics through fsr4-vk, no motion for single grass blades'

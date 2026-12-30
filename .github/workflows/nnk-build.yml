@@ -24,6 +24,7 @@ name: nnk-build
 # The third v7 adds Intel XeSS in Ocarina of Time (Intel's library is not part of it: the user puts libxess.dll into
 # user/xess), the upscaler's name in the menus and the motion of the swaying grass. The save states of the first ones load.
 # After its first plays: oot-650base.ps1 beside this file (steady FSR 4 on AMD, the menu picture, more motion).
+# After its second plays: FSR 4 on Intel graphics through fsr4-vk (fsr4-windows.sh beside this file).
 # v6m: v6k with official fixes of 28 and 29 December (the last edit step).
 # v6k: v6j with the fixes of the fifth and sixth review rounds (the last edit steps).
 # v6j: v6i with the fixes of the fourth review round and a library window that keeps its place (the three last edit steps).
@@ -43,8 +44,47 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+ fsr4:
+  name: FSR 4 for Intel graphics
+  runs-on: ubuntu-24.04
+  timeout-minutes: 90
+  steps:
+  - name: Fetch the build script
+    run: |
+      set -euo pipefail
+      curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/fsr4-windows.sh" \
+        "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/fsr4-windows.sh"
+      echo "e531cc48022b54e7e6324264c91f3a78ce70e3f05ba6c7864f10dd6d68021b87  $RUNNER_TEMP/fsr4-windows.sh" | sha256sum -c -
+
+  - name: Restore the library
+    id: library
+    uses: actions/cache/restore@v5
+    with:
+      path: ${{ runner.temp }}/fsr4-vk
+      key: fsr4-vk-windows-e531cc48022b54e7e6324264c91f3a78ce70e3f05ba6c7864f10dd6d68021b87
+
+  - name: Build the library
+    if: steps.library.outputs.cache-hit != 'true'
+    run: bash "$RUNNER_TEMP/fsr4-windows.sh" "$RUNNER_TEMP/fsr4-vk-work" "$RUNNER_TEMP/fsr4-vk"
+
+  - name: Save the library
+    if: steps.library.outputs.cache-hit != 'true'
+    uses: actions/cache/save@v5
+    with:
+      path: ${{ runner.temp }}/fsr4-vk
+      key: fsr4-vk-windows-e531cc48022b54e7e6324264c91f3a78ce70e3f05ba6c7864f10dd6d68021b87
+
+  - name: Upload the library
+    uses: actions/upload-artifact@v7
+    with:
+      name: fsr4-vk-windows
+      path: ${{ runner.temp }}/fsr4-vk/
+      if-no-files-found: error
+      retention-days: 14
+
  windows:
   name: Windows PGO ${{ matrix.variant }}
+  needs: fsr4
   runs-on: windows-2022
   timeout-minutes: 330
   strategy:
@@ -11099,7 +11139,7 @@ jobs:
       file=$(cygpath -u "$RUNNER_TEMP")/oot-650base.ps1
       curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$file" \
         "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/oot-650base.ps1"
-      echo "630f43d37feb56fcc311f893d08adebb5861472d22160a970b75a9fe66ede7a1  $file" | sha256sum -c -
+      echo "69bab096c289c4fbd83eaa166e964092233bfc8498dcdab313b59607cd582731  $file" | sha256sum -c -
       pwsh -NoProfile -File "$(cygpath -w "$file")" -Root "$GITHUB_WORKSPACE"
       git diff --stat | tail -n 1
 
@@ -11257,6 +11297,19 @@ jobs:
       }
       Remove-Item build/release/bin/*.pdb
       windeployqt --release --no-translations build/release/bin/lichii.exe
+
+  - name: Add FSR 4 for Intel graphics
+    uses: actions/download-artifact@v7
+    with:
+      name: fsr4-vk-windows
+      path: build/release/bin
+
+  - name: Check the package
+    shell: pwsh
+    run: |
+      foreach ($file in 'fsr4-vk.dll', 'licenses/fsr4-vk/LICENSE', 'licenses/fsr4-vk/AMD-FidelityFX-SDK-license.md') {
+        if (-not (Test-Path "build/release/bin/$file" -PathType Leaf)) { throw "$file is missing" }
+      }
 
   - name: Upload
     uses: actions/upload-artifact@v7
