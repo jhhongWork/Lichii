@@ -20,7 +20,7 @@ name: nnk-build
 # slowly (a GPU in a USB4 dock), the library search finds Korean and numbers, two hide-game fixes.
 # v6g: v6f, and states also keep the events and the video channels of the driver service (NieR:Automata).
 # v6h: v6g, with the fixes of the code review of 2026-12-28 (graphics and system, see the two last edit steps).
-# v7: v6m with steady picture edges in Ocarina of Time on Intel graphics, and #4187 (the last edit step).
+# v7: v6m with steady picture edges in Ocarina of Time on Intel graphics, softer textures for its grass with FSR, and #4187 (the last edit step).
 # v6m: v6k with official fixes of 28 and 29 December (the last edit step).
 # v6k: v6j with the fixes of the fifth and sixth review rounds (the last edit steps).
 # v6j: v6i with the fixes of the fourth review round and a library window that keeps its place (the three last edit steps).
@@ -8365,6 +8365,50 @@ jobs:
           '@
           Save-Source $path $text
 
+          # Our own (second v7, 2026-12-30): with FSR in Ocarina of Time, docked, every texture was read 1.58 levels too sharp, which makes
+          # thin grass flicker. Only what FSR's enlargement needs is left: log2(1080 / 1440). EDEN_OOT_LOD_BIAS=-1.58 brings the old value back, 0 is none.
+          $path = 'video_core/ocarina_upscale.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          /// Texture LOD bias added to Ocarina's mipmapped samplers while FSR upscales. AMD recommends
+          /// log2(render / output) - 1: -1.58 for docked 1440p -> 4K.
+          constexpr float OcarinaFsrLodBias(OcarinaUpscaleBackend backend) {
+              return backend == OcarinaUpscaleBackend::Fsr ? -1.58f : 0.0f;
+          }
+          '@ @'
+          /// Texture LOD bias added to Ocarina's mipmapped samplers while FSR upscales: log2(render / output)
+          /// for docked 1080p -> 1440p. AMD recommends one level more, but FSR gets no motion for the swaying
+          /// grass here, and its thin blades flicker with that.
+          constexpr float OcarinaFsrLodBias(OcarinaUpscaleBackend backend) {
+              return backend == OcarinaUpscaleBackend::Fsr ? -0.42f : 0.0f;
+          }
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/renderer_vulkan/vk_texture_cache.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                  ocarina_fsr_lod_bias =
+                      ocarina ? VideoCommon::OcarinaFsrLodBias(ResolveOcarinaUpscaler(device)) : 0.0f;
+              }
+          '@ @'
+                  ocarina_fsr_lod_bias =
+                      ocarina ? VideoCommon::OcarinaFsrLodBias(ResolveOcarinaUpscaler(device)) : 0.0f;
+                  if (*ocarina_fsr_lod_bias != 0.0f) {
+                      // For tests: another bias, from -4 to 0.
+                      if (const char* const value = std::getenv("EDEN_OOT_LOD_BIAS")) {
+                          char* end = nullptr;
+                          const f32 choice = std::strtof(value, &end);
+                          if (end != value && choice >= -4.0f && choice <= 0.0f) {
+                              ocarina_fsr_lod_bias = choice;
+                          }
+                      }
+                      LOG_INFO(Render_Vulkan, "Ocarina FSR texture LOD bias (docked): {:.2f}",
+                               *ocarina_fsr_lod_bias);
+                  }
+              }
+          '@
+          Save-Source $path $text
           git diff --stat | Select-Object -Last 1
 
       - name: Exclude build directories from Windows Defender
