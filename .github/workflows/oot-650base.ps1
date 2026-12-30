@@ -1009,4 +1009,101 @@ $text = Swap-Text $text @'
         result.off = text.empty() || text == "off" || text == "0";
 '@
 Save-Source $path $text
-'Ocarina: FSR 4 on Intel graphics through fsr4-vk, no motion for single grass blades'
+# ---- 7. the bar under the game names the FSR 4 in use: "FSR 4.1.2" for AMD's own, "FSR 4.1.1-vk" for fsr4-vk
+$path = 'video_core/ocarina_upscaler_status.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+inline std::atomic<u64> ocarina_upscaler_frames{0}; ///< Frames drawn by any of them.
+'@ @'
+inline std::atomic<u64> ocarina_upscaler_frames{0}; ///< Frames drawn by any of them.
+
+/// The FSR 4 that runs: major, minor and patch in a byte each, and FSR4_PORT for fsr4-vk. 0 for
+/// one whose name has no version.
+inline constexpr u32 FSR4_PORT = 1U << 24;
+inline std::atomic<u32> ocarina_fsr4_version{0};
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_fsr4_upscaler.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include "common/settings.h"
+'@ @'
+#include "common/settings.h"
+#include "video_core/ocarina_upscaler_status.h"
+'@
+$text = Swap-Text $text @'
+/// Whether FSR 4 runs through fsr4-vk here
+'@ @'
+/// "4.1.2" or "4.1.1 Vulkan INT8" as VideoCore::ocarina_fsr4_version has it, or 0.
+u32 PackedVersion(std::string_view name) {
+    std::array<u32, 3> parts{};
+    size_t part = 0;
+    bool digits = false;
+    for (const char c : name) {
+        if (c >= '0' && c <= '9') {
+            parts[part] = parts[part] * 10 + static_cast<u32>(c - '0');
+            digits = true;
+            if (parts[part] > 255) {
+                return 0;
+            }
+        } else if (c == '.' && digits && part + 1 < parts.size()) {
+            ++part;
+            digits = false;
+        } else {
+            break;
+        }
+    }
+    return digits && part == 2 ? (parts[0] << 16) | (parts[1] << 8) | parts[2] : 0;
+}
+
+/// Whether FSR 4 runs through fsr4-vk here
+'@
+$text = Swap-Text $text @'
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <vector>
+'@ @'
+#include <array>
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+'@
+$text = Swap-Text $text @'
+    render_extent = render_size;
+    upscale_extent = upscale_size;
+'@ @'
+    render_extent = render_size;
+    upscale_extent = upscale_size;
+    const u32 version = PackedVersion(provider_name);
+    VideoCore::ocarina_fsr4_version.store(
+        version != 0 && port ? version | VideoCore::FSR4_PORT : version, std::memory_order_relaxed);
+'@
+Save-Source $path $text
+
+$path = 'lichii/main_window.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+        case VideoCore::OcarinaUpscaler::Fsr4:
+            upscaler_text = QStringLiteral("FSR 4");
+            break;
+'@ @'
+        case VideoCore::OcarinaUpscaler::Fsr4: {
+            const u32 version = VideoCore::ocarina_fsr4_version.load(std::memory_order_relaxed);
+            upscaler_text = QStringLiteral("FSR 4");
+            if (version != 0) {
+                upscaler_text = QStringLiteral("FSR %1.%2.%3")
+                                    .arg((version >> 16) & 0xFF)
+                                    .arg((version >> 8) & 0xFF)
+                                    .arg(version & 0xFF);
+                if ((version & VideoCore::FSR4_PORT) != 0) {
+                    upscaler_text += QStringLiteral("-vk");
+                }
+            }
+            break;
+        }
+'@
+Save-Source $path $text'Ocarina: FSR 4 on Intel graphics through fsr4-vk, its version in the bar, no motion for single grass blades'
