@@ -23,6 +23,7 @@ name: nnk-build
 # v7: v6m with steady picture edges in Ocarina of Time on Intel graphics, softer textures for its grass with FSR, and #4187 (the last edit step).
 # The third v7 adds Intel XeSS in Ocarina of Time (Intel's library is not part of it: the user puts libxess.dll into
 # user/xess), the upscaler's name in the menus and the motion of the swaying grass. The save states of the first ones load.
+# After its first plays: oot-650base.ps1 beside this file (steady FSR 4 on AMD, the menu picture, more motion).
 # v6m: v6k with official fixes of 28 and 29 December (the last edit step).
 # v6k: v6j with the fixes of the fifth and sixth review rounds (the last edit steps).
 # v6j: v6i with the fixes of the fourth review round and a library window that keeps its place (the three last edit steps).
@@ -11089,6 +11090,18 @@ jobs:
       Save-Source $path $text
 
       git diff --stat | Select-Object -Last 1
+
+  # Changes of our own, in a file beside this one: GitHub takes workflow files up to 500 KB.
+  - name: Fix what the first plays of Ocarina of Time showed
+    shell: bash
+    run: |
+      set -euo pipefail
+      file=$(cygpath -u "$RUNNER_TEMP")/oot-650base.ps1
+      curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$file" \
+        "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/oot-650base.ps1"
+      echo "630f43d37feb56fcc311f893d08adebb5861472d22160a970b75a9fe66ede7a1  $file" | sha256sum -c -
+      pwsh -NoProfile -File "$(cygpath -w "$file")" -Root "$GITHUB_WORKSPACE"
+      git diff --stat | tail -n 1
 
   - name: Exclude build directories from Windows Defender
     shell: pwsh

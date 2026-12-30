@@ -1,0 +1,606 @@
+# Ocarina of Time, after the first plays of the third v7 (2026-12-31). Runs on the source of build-650 after the
+# steps of nnk-build.yml, which fetches this file from beside itself.
+# 1. FSR 4 on AMD's driver draws the scene without the sub-pixel shake: with it the hat and the sword flickered by day.
+# 2. The picture beside the item page of the pause menu is not dropped by the texture cache's collector (#2056).
+# 3. The grass motion takes only the programs that read the pool alone, with three corners or six for four triangles.
+# 4. The motion of every skinned mesh drawn like Link's body, not of the body alone.
+param([string]$Root = $env:GITHUB_WORKSPACE)
+$ErrorActionPreference = 'Stop'
+$enc = New-Object Text.UTF8Encoding $false
+function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+function Swap-Text($text, $old, $new, $times = 1) {
+    $old = $old -replace "`r", ''
+    $new = $new -replace "`r", ''
+    $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+    if ($found -ne $times) { throw "expected $times, found $found : $old" }
+    $text.Replace($old, $new)
+}
+
+# ---- 2. the menu picture
+$path = 'video_core/texture_cache/texture_cache.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+using namespace Common::Literals;
+'@ @'
+using namespace Common::Literals;
+
+/// The picture beside the item page of Ocarina of Time's pause menu: 1120x1333, or 840x1000 in
+/// handheld mode. The game draws it once and shows it for as long as the page is open. Dropped by
+/// the collector in between, it came back as whatever the memory held (#2056).
+[[nodiscard]] inline bool IsOcarinaMenuPicture(const ImageBase& image) {
+    const auto& size = image.info.size;
+    return image.info.format == PixelFormat::B10G11R11_FLOAT && size.width >= 600 &&
+           size.width <= 2400 && size.height > size.width && size.height * 2 < size.width * 3 &&
+           size.depth == 1 && image.info.resources.levels == 1 &&
+           image.info.resources.layers == 1 &&
+           Settings::GetCurrentProgramID() == 0x0400486024DEC000ULL;
+}
+
+inline void NoteOcarinaMenuPicture(const char* what, const ImageBase& image) {
+    static std::atomic<u32> noted{};
+    if (noted.fetch_add(1, std::memory_order_relaxed) < 48) {
+        LOG_INFO(HW_GPU, "Ocarina menu picture {}: {}x{} at {:#x}, flags {:#x}", what,
+                 image.info.size.width, image.info.size.height, image.gpu_addr,
+                 static_cast<u32>(image.flags));
+    }
+}
+'@
+$text = Swap-Text $text @'
+            (evict_bad_overlaps && False(image.flags & ImageFlagBits::BadOverlap))) {
+            return false;
+        }
+'@ @'
+            (evict_bad_overlaps && False(image.flags & ImageFlagBits::BadOverlap))) {
+            return false;
+        }
+        if (!out_of_memory && True(image.flags & ImageFlagBits::GpuModified) &&
+            False(image.flags & ImageFlagBits::Remapped) && IsOcarinaMenuPicture(image)) {
+            // Asked every frame while the picture is old: a few lines are enough.
+            static u32 kept{};
+            if (kept < 4800 && kept++ % 600 == 0) {
+                NoteOcarinaMenuPicture("kept", image);
+            }
+            return false;
+        }
+'@
+$text = Swap-Text $text @'
+                            ImageFlagBits::Unbacked))) {
+        return;
+    }
+    if (Common::DkbFrameTrace::Enabled()) {
+        static u64 marked{};
+'@ @'
+                            ImageFlagBits::Unbacked))) {
+        return;
+    }
+    if (IsOcarinaMenuPicture(image)) {
+        NoteOcarinaMenuPicture("dropped", image);
+    }
+    if (Common::DkbFrameTrace::Enabled()) {
+        static u64 marked{};
+'@
+$text = Swap-Text $text @'
+            const bool upload = WritebackSwitches::UploadStale();
+'@ @'
+            const bool menu_picture = IsOcarinaMenuPicture(image);
+            if (menu_picture) {
+                NoteOcarinaMenuPicture("made over dropped bytes", image);
+            }
+            const bool upload = WritebackSwitches::UploadStale() || menu_picture;
+'@
+Save-Source $path $text
+
+# ---- 3. the grass programs
+$path = 'video_core/renderer_vulkan/vk_graphics_pipeline.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+        u32 vertices{};
+        u32 primitives{};
+        for (u32 stage = 0; stage < 2; ++stage) {
+'@ @'
+        u32 vertices{};
+        u32 primitives{};
+        u32 buffers{};
+        for (u32 stage = 0; stage < 2; ++stage) {
+'@
+$text = Swap-Text $text @'
+                    found = OcarinaTurfBinding{stage, index, false};
+                }
+                ++index;
+            }
+        }
+        if (found) {
+'@ @'
+                    found = OcarinaTurfBinding{stage, index, false};
+                }
+                ++index;
+                ++buffers;
+            }
+        }
+        // Other programs have their data at the same place: they read more than that one buffer, or
+        // make other shapes.
+        if (buffers != 1 || primitives == 0 ||
+            (vertices != primitives * 3 && vertices * 2 != primitives * 3)) {
+            return std::nullopt;
+        }
+        if (found) {
+'@
+Save-Source $path $text
+
+# ---- 4. the characters, in the upscaler
+$path = 'video_core/renderer_vulkan/vk_ocarina_camera_motion.h'
+$text = Read-Source $path
+$text = Swap-Text $text 'const OcarinaActorMesh& mesh,' 'std::span<const OcarinaActorMesh> meshes,'
+$text = Swap-Text $text @"
+    [[nodiscard]] bool EvaluationFailed() const;
+
+"@ @"
+    [[nodiscard]] bool EvaluationFailed() const;
+    /// FSR 4 makes the picture, not one of the upscalers that take over when it fails.
+    [[nodiscard]] bool UsesFsr4() const;
+
+"@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_ocarina_camera_motion.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+                const ActorOverlay* overlay, const OcarinaTurfMotion* turf,
+                const OcarinaTurfMotion::Frame* turf_frame) {
+        scheduler.Record([this, descriptors, parameters, motion, size, overlay, turf, turf_frame]
+'@ @'
+                const std::vector<std::unique_ptr<ActorOverlay>>* overlays,
+                const OcarinaTurfMotion* turf, const OcarinaTurfMotion::Frame* turf_frame) {
+        scheduler.Record([this, descriptors, parameters, motion, size, overlays, turf, turf_frame]
+'@
+$text = Swap-Text $text @'
+            if (overlay) {
+                overlay->Draw(cmdbuf);
+            }
+'@ @'
+            if (overlays) {
+                const VkMemoryBarrier between_overlays{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                };
+                for (const auto& overlay : *overlays) {
+                    overlay->Draw(cmdbuf);
+                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                                           between_overlays);
+                }
+            }
+'@
+$text = Swap-Text $text @'
+    std::unique_ptr<ActorOverlay> overlay;
+'@ @'
+    std::vector<std::unique_ptr<ActorOverlay>> overlays;
+'@
+$text = Swap-Text $text @"
+bool OcarinaUpscaler::EvaluationFailed() const {
+
+"@ @"
+bool OcarinaUpscaler::UsesFsr4() const {
+    return impl->UsesFsr4();
+}
+
+bool OcarinaUpscaler::EvaluationFailed() const {
+
+"@
+$text = Swap-Text $text 'const OcarinaActorMesh& mesh, VkImage depth_image, u64 frame,' 'std::span<const OcarinaActorMesh> meshes, VkImage depth_image, u64 frame,'
+$text = Swap-Text $text @'
+    const ActorTransforms actor_transforms{
+        current, history_camera, mesh.current_origin, mesh.previous_origin,
+        {static_cast<f32>(extent.width), static_cast<f32>(extent.height)}, jitter,
+    };
+    // Without Link's pose (dialogue, cutscenes, first person) the motion comes from the camera alone.
+    const ActorOverlay* active_overlay = nullptr;
+    if (!mesh.indices.empty()) {
+        if (!state.actor_shared) {
+            state.actor_shared = std::make_unique<ActorOverlayShared>(state.device);
+        }
+        if (!resources.overlay ||
+            !resources.overlay->Update(state.device, mesh, actor_transforms, depth, sampler)) {
+            resources.overlay = std::make_unique<ActorOverlay>(
+                state.device, state.allocator, *state.actor_shared, mesh, actor_transforms, depth,
+                sampler, *resources.motion_view, extent);
+        }
+        active_overlay = resources.overlay.get();
+    }
+'@ @'
+    // Without a pose (first person, loading) the motion comes from the camera alone.
+    if (!meshes.empty()) {
+        if (!state.actor_shared) {
+            state.actor_shared = std::make_unique<ActorOverlayShared>(state.device);
+        }
+        // The slot is free, so what it drew last time can be used again or go.
+        std::vector<std::unique_ptr<ActorOverlay>> overlays;
+        overlays.reserve(meshes.size());
+        for (const OcarinaActorMesh& mesh : meshes) {
+            const ActorTransforms actor_transforms{
+                current, history_camera, mesh.current_origin, mesh.previous_origin,
+                {static_cast<f32>(extent.width), static_cast<f32>(extent.height)}, jitter,
+            };
+            std::unique_ptr<ActorOverlay> overlay;
+            for (auto& used : resources.overlays) {
+                if (used && used->Update(state.device, mesh, actor_transforms, depth, sampler)) {
+                    overlay = std::move(used);
+                    break;
+                }
+            }
+            if (!overlay) {
+                overlay = std::make_unique<ActorOverlay>(
+                    state.device, state.allocator, *state.actor_shared, mesh, actor_transforms,
+                    depth, sampler, *resources.motion_view, extent);
+            }
+            overlays.push_back(std::move(overlay));
+        }
+        resources.overlays = std::move(overlays);
+    }
+    const auto* const active_overlays = meshes.empty() ? nullptr : &resources.overlays;
+'@
+$text = Swap-Text $text '*resources.motion, extent, active_overlay, state.turf.get(),' '*resources.motion, extent, active_overlays, state.turf.get(),'
+Save-Source $path $text
+
+# ---- 1. and 4. in the rasterizer
+$path = 'video_core/renderer_vulkan/vk_rasterizer.h'
+$text = Read-Source $path
+$text = Swap-Text $text 'class RasterizerVulkan final :' "struct OcarinaActorMesh;`n`nclass RasterizerVulkan final :"
+$text = Swap-Text $text @'
+    void ReadOcarinaActor(struct OcarinaActorMesh& mesh);
+'@ @'
+    void ReadOcarinaActors(std::vector<OcarinaActorMesh>& meshes);
+'@
+$text = Swap-Text $text @'
+        s32 base_vertex{};
+        std::array<f32, 4> origin{};
+        std::array<f32, 280 * 12> bones{};
+    } oot_actor, oot_previous_actor;
+'@ @'
+        s32 base_vertex{};
+        u32 index_count{};
+        std::array<f32, 4> origin{};
+        std::array<f32, 280 * 12> bones{};
+
+        /// Another pass over the same mesh in the same frame (depth, shadow, colour).
+        [[nodiscard]] bool SameDraw(const OcarinaActorPose& other) const {
+            return SameMesh(other) && origin == other.origin;
+        }
+        [[nodiscard]] bool SameMesh(const OcarinaActorPose& other) const {
+            return channel == other.channel && vertex == other.vertex &&
+                   indices == other.indices && base_vertex == other.base_vertex &&
+                   index_count == other.index_count;
+        }
+    };
+    static constexpr size_t MAX_OOT_ACTORS = 24;
+    /// The indices of Link's body, which is taken however many others were drawn before it.
+    static constexpr u32 OOT_LINK_INDICES = 9702;
+    /// The skinned meshes of the last two frames that had any.
+    std::vector<OcarinaActorPose> oot_actors;
+    std::vector<OcarinaActorPose> oot_previous_actors;
+'@
+$text = Swap-Text $text @'
+    bool oot_back_actor_captured{};
+'@ @'
+    /// The meshes the back took this frame, without their bones.
+    struct OcarinaActorKey {
+        GPUVAddr vertex{};
+        GPUVAddr indices{};
+        s32 base_vertex{};
+        u32 index_count{};
+        std::array<f32, 4> origin{};
+        bool operator==(const OcarinaActorKey&) const = default;
+    };
+    std::vector<OcarinaActorKey> oot_back_actors;
+    std::vector<u64> oot_surveyed_programs; ///< of the vertex stage, each logged once
+    [[nodiscard]] bool MayDrawOcarinaActor() const;
+    void SurveyOcarinaProgram(u64 shader_hash);
+    bool ReadOcarinaActor(const OcarinaActorPose& now, const OcarinaActorPose& before,
+                          OcarinaActorMesh& mesh);
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_rasterizer.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+                const bool want_actor =
+                    !oot_back_actor_captured && is_indexed &&
+                    pipeline->ShaderHashes()[1] == 0x28c6e527634f814aULL;
+'@ @'
+                const bool want_actor = is_indexed && MayDrawOcarinaActor();
+                if (is_indexed) {
+                    SurveyOcarinaProgram(pipeline->ShaderHashes()[1]);
+                }
+'@
+$text = Swap-Text $text @'
+    oot_back_actor_captured = false;
+'@ @'
+    oot_back_actors.clear();
+'@
+$text = Swap-Text $text @'
+    if (shader_hash == 0x28c6e527634f814aULL && is_indexed && !is_indirect &&
+        oot_actor.frame != render_trace_frame) {
+        if (const auto actor = CaptureOcarinaActor()) {
+            ApplyOcarinaActor(*actor);
+        }
+    }
+}
+'@ @'
+    static_cast<void>(shader_hash);
+    if (is_indexed && !is_indirect && MayDrawOcarinaActor()) {
+        if (const auto actor = CaptureOcarinaActor()) {
+            ApplyOcarinaActor(*actor);
+        }
+    }
+}
+'@
+$text = Swap-Text $text @'
+    oot_previous_actor = oot_actor;
+    oot_actor = pose;
+    oot_actor.frame = render_trace_frame;
+}
+'@ @'
+    if (oot_actors.empty() || oot_actors.front().frame != render_trace_frame) {
+        std::swap(oot_previous_actors, oot_actors);
+        oot_actors.clear();
+    }
+    if ((oot_actors.size() >= MAX_OOT_ACTORS && pose.index_count != OOT_LINK_INDICES) ||
+        std::ranges::any_of(oot_actors, [&](const auto& other) { return other.SameDraw(pose); })) {
+        return;
+    }
+    oot_actors.push_back(pose);
+    oot_actors.back().frame = render_trace_frame;
+}
+
+/// A draw with the vertex layout of Link's body: 48 bytes a vertex, in triangles. The target is
+/// wide, as the scene's are: the shadow maps are not.
+bool RasterizerVulkan::MayDrawOcarinaActor() const {
+    const auto& regs = maxwell3d->regs;
+    const auto& draw = maxwell3d->draw_manager.draw_state;
+    const auto& stream = regs.vertex_streams[0];
+    const bool clip_set = regs.surface_clip.width != 0 && regs.surface_clip.height != 0;
+    const u32 width = clip_set ? u32{regs.surface_clip.width} : u32{regs.rt[0].width};
+    const u32 height = clip_set ? u32{regs.surface_clip.height} : u32{regs.rt[0].height};
+    return draw.topology == Maxwell::PrimitiveTopology::Triangles &&
+           draw.index_buffer.count >= 36 && draw.index_buffer.count <= 60000 &&
+           draw.index_buffer.count % 3 == 0 && draw.index_buffer.FormatSizeInBytes() == 2 &&
+           stream.IsEnabled() && stream.stride == 48 && regs.zeta_enable != 0 && width >= 640 &&
+           width * 3 >= height * 4;
+}
+
+/// Logs each vertex program of the scene once, with its first draw: which ones draw the hats, the
+/// swords and the other characters cannot be told without it.
+void RasterizerVulkan::SurveyOcarinaProgram(u64 shader_hash) {
+    if (shader_hash == 0 || oot_surveyed_programs.size() >= 96) {
+        return;
+    }
+    const auto& regs = maxwell3d->regs;
+    if (regs.rt[0].format != Tegra::RenderTargetFormat::B10G11R11_FLOAT || regs.zeta_enable == 0 ||
+        regs.rt[0].width < 1280 ||
+        std::ranges::find(oot_surveyed_programs, shader_hash) != oot_surveyed_programs.end()) {
+        return;
+    }
+    oot_surveyed_programs.push_back(shader_hash);
+    std::string text;
+    for (u32 location = 0; location < 12; ++location) {
+        const auto& attrib = regs.vertex_attrib_format[location];
+        if (attrib.constant) {
+            continue;
+        }
+        text += fmt::format(" {}:{}+{}/{}", location, static_cast<u32>(attrib.buffer),
+                            static_cast<u32>(attrib.offset),
+                            static_cast<u32>(MaxwellToVK::VertexFormat(device, attrib.type,
+                                                                      attrib.size)));
+    }
+    text += " |";
+    const auto& banks = maxwell3d->state.shader_stages[0].const_buffers;
+    for (u32 bank = 1; bank < 10; ++bank) {
+        if (banks[bank].enabled) {
+            text += fmt::format(" c{}={}", bank, static_cast<u32>(banks[bank].size));
+        }
+    }
+    LOG_INFO(Render_Vulkan, "Ocarina vertex program {:016x}: {} indices, stride {}, inputs{}",
+             shader_hash, static_cast<u32>(maxwell3d->draw_manager.draw_state.index_buffer.count),
+             static_cast<u32>(regs.vertex_streams[0].stride), text);
+}
+'@
+$text = Swap-Text $text @'
+    if (facts.actor && oot_actor.frame != render_trace_frame) {
+'@ @'
+    if (facts.actor) {
+'@
+$text = Swap-Text $text @'
+    if (shader_hash == 0x28c6e527634f814aULL && is_indexed && !is_indirect &&
+        !oot_back_actor_captured) {
+        if (auto actor = CaptureOcarinaActor()) {
+            oot_back_actor_captured = true;
+            take().actor = std::make_unique<OcarinaActorPose>(std::move(*actor));
+        }
+    }
+'@ @'
+    static_cast<void>(shader_hash);
+    if (is_indexed && !is_indirect && MayDrawOcarinaActor() &&
+        (oot_back_actors.size() < MAX_OOT_ACTORS ||
+         maxwell3d->draw_manager.draw_state.index_buffer.count == OOT_LINK_INDICES)) {
+        if (auto actor = CaptureOcarinaActor()) {
+            const OcarinaActorKey drawn{actor->vertex, actor->indices, actor->base_vertex,
+                                        actor->index_count, actor->origin};
+            if (std::ranges::find(oot_back_actors, drawn) == oot_back_actors.end()) {
+                oot_back_actors.push_back(drawn);
+                take().actor = std::make_unique<OcarinaActorPose>(std::move(*actor));
+            }
+        }
+    }
+'@
+$text = Swap-Text $text @'
+    if (draw.index_buffer.count != 9702 || draw.index_buffer.FormatSizeInBytes() != 2 ||
+        !stream.IsEnabled() || stream.stride != 48 || regs.vertex_stream_instances.IsInstancingEnabled(0)) {
+        return std::nullopt;
+    }
+'@ @'
+    if (!MayDrawOcarinaActor() || regs.vertex_stream_instances.IsInstancingEnabled(0)) {
+        return std::nullopt;
+    }
+'@
+$text = Swap-Text $text @'
+        .base_vertex = static_cast<s32>(draw.base_index),
+    };
+    bool origin_found{}, bones_found{};
+'@ @'
+        .base_vertex = static_cast<s32>(draw.base_index),
+        .index_count = draw.index_buffer.count,
+    };
+    bool origin_found{}, bones_found{};
+'@
+$text = Swap-Text $text @'
+/// Read the shared mesh only when both poses refer to the same vertex and index buffers.
+void RasterizerVulkan::ReadOcarinaActor(OcarinaActorMesh& mesh) {
+    const auto& now = oot_actor;
+    const auto& before = oot_previous_actor;
+    if (now.frame != render_trace_frame || before.frame + 1 != now.frame ||
+        now.channel != gpu_memory || before.channel != now.channel || now.vertex != before.vertex ||
+        now.indices != before.indices || now.base_vertex != before.base_vertex) {
+        return;
+    }
+'@ @'
+/// The meshes drawn this frame and the one before. Of several characters with the same mesh the
+/// nearest one of the frame before is taken. Where another program moves the vertices in another
+/// way, the depth comparison of ocarina_actor_motion.frag leaves its pixels out.
+void RasterizerVulkan::ReadOcarinaActors(std::vector<OcarinaActorMesh>& meshes) {
+    const bool noted = render_trace_frame % 600 == 0;
+    const bool drawn = !oot_actors.empty() && oot_actors.front().frame == render_trace_frame;
+    const bool followed = drawn && !oot_previous_actors.empty() &&
+                          oot_previous_actors.front().frame + 1 == render_trace_frame;
+    std::string text;
+    if (followed) {
+        size_t bytes = 0;
+        for (const OcarinaActorPose& now : oot_actors) {
+            const OcarinaActorPose* before = nullptr;
+            f32 nearest = 0.0f;
+            for (const OcarinaActorPose& other : oot_previous_actors) {
+                if (!now.SameMesh(other)) {
+                    continue;
+                }
+                f32 distance = 0.0f;
+                for (size_t axis = 0; axis < 3; ++axis) {
+                    const f32 step = now.origin[axis] - other.origin[axis];
+                    distance += step * step;
+                }
+                if (before == nullptr || distance < nearest) {
+                    before = &other;
+                    nearest = distance;
+                }
+            }
+            OcarinaActorMesh mesh{};
+            const bool read = before != nullptr &&
+                              (bytes < 6'000'000 || now.index_count == OOT_LINK_INDICES) &&
+                              ReadOcarinaActor(now, *before, mesh);
+            if (noted) {
+                text += fmt::format(" {}{}", now.index_count, read ? "" : "(left out)");
+            }
+            if (read) {
+                bytes += mesh.vertices.size() + mesh.indices.size() * sizeof(u16);
+                meshes.push_back(std::move(mesh));
+            }
+        }
+    }
+    if (noted) {
+        LOG_INFO(Render_Vulkan, "Ocarina characters with motion: frame={} {} of {} meshes:{}",
+                 render_trace_frame, meshes.size(), drawn ? oot_actors.size() : 0, text);
+    }
+}
+
+/// Read the shared mesh of two poses that refer to the same vertex and index buffers.
+bool RasterizerVulkan::ReadOcarinaActor(const OcarinaActorPose& now,
+                                        const OcarinaActorPose& before, OcarinaActorMesh& mesh) {
+    if (now.channel != gpu_memory) {
+        return false;
+    }
+'@
+$text = Swap-Text $text @'
+    constexpr size_t index_count = 9702;
+    constexpr size_t stride = 48;
+    std::vector<u16> indices(index_count);
+    if (!read(now.indices, indices.data(), indices.size() * sizeof(u16))) {
+        return;
+    }
+'@ @'
+    constexpr size_t stride = 48;
+    std::vector<u16> indices(now.index_count);
+    if (!read(now.indices, indices.data(), indices.size() * sizeof(u16))) {
+        return false;
+    }
+'@
+$text = Swap-Text $text @'
+    if (first < 0 || first > (1 << 20) || vertex_count > 16384) {
+        return;
+    }
+    std::vector<u8> vertices(vertex_count * stride);
+    if (!read(now.vertex + first * stride, vertices.data(), vertices.size())) {
+        return;
+    }
+'@ @'
+    if (first < 0 || first > (1 << 20) || vertex_count > 32768) {
+        return false;
+    }
+    std::vector<u8> vertices(vertex_count * stride);
+    if (!read(now.vertex + first * stride, vertices.data(), vertices.size())) {
+        return false;
+    }
+'@
+$text = Swap-Text $text @'
+    mesh = {std::move(vertices), std::move(indices), now.origin, before.origin, now.bones, before.bones};
+}
+'@ @'
+    mesh = {std::move(vertices), std::move(indices), now.origin, before.origin, now.bones, before.bones};
+    return true;
+}
+'@
+$text = Swap-Text $text @'
+    OcarinaActorMesh mesh{};
+    ReadOcarinaActor(mesh);
+'@ @'
+    std::vector<OcarinaActorMesh> meshes;
+    ReadOcarinaActors(meshes);
+'@
+$text = Swap-Text $text 'oot_motion.previous, mesh, depth.ImageHandle(),' 'oot_motion.previous, meshes, depth.ImageHandle(),'
+$text = Swap-Text $text @'
+                if (choice != "off") {
+                    want = VideoCommon::OcarinaJitter(index, truncated_edges);
+                }
+'@ @'
+                // FSR 4 draws a clean picture without the offsets, and with them the hat and the
+                // sword of Link flickered in the sun (RX 7600M XT). "on" keeps them there.
+                // Where FSR 3.1 or XeSS took over, they get them.
+                const bool steady = choice.empty() && oot_live_dlss && oot_live_dlss->UsesFsr4();
+                if (choice != "off" && !steady) {
+                    want = VideoCommon::OcarinaJitter(index, truncated_edges);
+                }
+'@
+# What the grass programs were given, a few times: the places of these words are not proven on this base.
+$text = Swap-Text $text @'
+    if (pool.Capacity() == 0 || pool.prefix % sizeof(u32) != 0) {
+        return std::nullopt;
+    }
+    return pool;
+'@ @'
+    if (pool.Capacity() == 0 || pool.prefix % sizeof(u32) != 0) {
+        return std::nullopt;
+    }
+    static std::atomic<u32> seen{};
+    if (const u32 count = seen.fetch_add(1, std::memory_order_relaxed);
+        count < 6 || (count % 4096 == 0 && count < 65536)) {
+        LOG_INFO(Render_Vulkan,
+                 "Ocarina grass pool {:#x} {}: room {}, eye ({:.2f} {:.2f} {:.2f}), origin ({:.2f} "
+                 "{:.2f} {:.2f}), shape ({:.4f} {:.4f} {:.4f}), cut {:.2f}",
+                 pool.address, pool.ribbon ? "ribbons" : "triangles", pool.Capacity(), pool.eye[0],
+                 pool.eye[1], pool.eye[2], pool.origin[0], pool.origin[1], pool.origin[2],
+                 pool.shape[0], pool.shape[1], pool.shape[2], pool.cut);
+    }
+    return pool;
+'@
+Save-Source $path $text
+'Ocarina: steady FSR 4, kept menu picture, exact grass programs, motion of all skinned meshes'
