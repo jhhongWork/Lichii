@@ -20,6 +20,8 @@ name: nnk-build
 # slowly (a GPU in a USB4 dock), the library search finds Korean and numbers, two hide-game fixes.
 # v6g: v6f, and states also keep the events and the video channels of the driver service (NieR:Automata).
 # v6h: v6g, with the fixes of the code review of 2026-12-28 (graphics and system, see the two last edit steps).
+# v7-xess: v7 with Intel XeSS in place of FSR 3.1 in Ocarina of Time on Intel graphics (the last edit step), a test build.
+# Intel's library is not part of it: the user puts libxess.dll into user/xess. The version line stays v7 for the save states.
 # v7: v6m with steady picture edges in Ocarina of Time on Intel graphics, softer textures for its grass with FSR, and #4187 (the last edit step).
 # v6m: v6k with official fixes of 28 and 29 December (the last edit step).
 # v6k: v6j with the fixes of the fifth and sixth review rounds (the last edit steps).
@@ -48,7 +50,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v7
+          - variant: v7-xess
             later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
@@ -117,8 +119,8 @@ jobs:
             git apply --verbose --exclude='src/tests/*' --exclude='*.md' "${skip[@]}" "$dir/$n.diff"
           done
           # The log's version line names the variant; the release tag stays a plain build-N.
-          sed -i "s/^set(GIT_DESC \${BUILD_VERSION})\$/set(GIT_DESC \"\${BUILD_VERSION}-650base-$VARIANT\")/" CMakeModules/GenerateSCMRev.cmake
-          grep -F -- "-650base-$VARIANT" CMakeModules/GenerateSCMRev.cmake
+          sed -i "s/^set(GIT_DESC \${BUILD_VERSION})\$/set(GIT_DESC \"\${BUILD_VERSION}-650base-${VARIANT%-xess}\")/" CMakeModules/GenerateSCMRev.cmake
+          grep -F -- "-650base-${VARIANT%-xess}" CMakeModules/GenerateSCMRev.cmake
           git diff --stat
 
       - name: Split the ASTC decodes, mark every GPU command, place the badges
@@ -8411,6 +8413,1065 @@ jobs:
           Save-Source $path $text
           git diff --stat | Select-Object -Last 1
 
+      - name: Add Intel XeSS for Ocarina of Time
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+
+          # Intel's public XeSS headers (MIT), pinned by commit and checksum. Intel's library is not part of the build.
+          $headers = "$Root/externals/xess/xess"
+          New-Item -ItemType Directory -Force $headers | Out-Null
+          $sums = [ordered]@{
+              'xess.h'    = 'D6F09F2DFA7050C09C679FBADA2281CEF421CDB14A51AFD94EFD9AC366D71677'
+              'xess_vk.h' = '60D677E15444D92AF78C6751C0D1E94DEAC27D92640894495ED82030BD7C2E72'
+          }
+          foreach ($name in $sums.Keys) {
+              & curl.exe -fsSL --retry 3 --retry-delay 2 -o "$headers/$name" "https://raw.githubusercontent.com/intel/xess/de0fb9c1c510661c571164e1418ceca8101dab69/inc/xess/$name"
+              if ($LASTEXITCODE -ne 0) { throw "Failed to download $name" }
+              if ((Get-FileHash -Algorithm SHA256 "$headers/$name").Hash -ne $sums[$name]) { throw "$name checksum mismatch" }
+          }
+
+          $path = 'video_core/CMakeLists.txt'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              renderer_vulkan/vk_fsr4_upscaler.h
+          '@ @'
+              renderer_vulkan/vk_fsr4_upscaler.h
+              renderer_vulkan/vk_xess_upscaler.cpp
+              renderer_vulkan/vk_xess_upscaler.h
+              vulkan_common/xess_api.h
+              vulkan_common/xess_runtime.cpp
+              vulkan_common/xess_runtime.h
+          '@
+          $text = Swap-Text $text @'
+          target_include_directories(video_core PRIVATE ${CMAKE_SOURCE_DIR}/externals/ffx-api)
+          '@ @'
+          target_include_directories(video_core PRIVATE ${CMAKE_SOURCE_DIR}/externals/ffx-api)
+          # Intel's XeSS headers (MIT), for calling the libxess.dll the user has (xess_runtime.cpp).
+          target_include_directories(video_core SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/externals/xess)
+          '@
+          Save-Source $path $text
+
+          Save-Source 'video_core/vulkan_common/xess_api.h' (@'
+          // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+          // SPDX-License-Identifier: GPL-3.0-or-later
+
+          // The functions taken from Intel's libxess.dll. Its import library is not linked.
+
+          #pragma once
+
+          #ifdef _WIN32
+
+          #include "video_core/vulkan_common/vulkan_wrapper.h"
+
+          #include <xess/xess.h>
+          #include <xess/xess_vk.h>
+
+          namespace Vulkan::XessRuntime {
+
+          struct Api {
+              decltype(&xessGetVersion) get_version{};
+              decltype(&xessVKGetRequiredInstanceExtensions) instance_extensions{};
+              decltype(&xessVKGetRequiredDeviceExtensions) device_extensions{};
+              decltype(&xessVKGetRequiredDeviceFeatures) device_features{};
+              decltype(&xessVKCreateContext) create_context{};
+              decltype(&xessVKInit) init{};
+              decltype(&xessVKExecute) execute{};
+              decltype(&xessDestroyContext) destroy_context{};
+              decltype(&xessGetOptimalInputResolution) input_resolution{};
+              decltype(&xessSetVelocityScale) set_velocity_scale{};
+              decltype(&xessSetJitterScale) set_jitter_scale{};
+              // Null in a library without them.
+              decltype(&xessSetLoggingCallback) set_logging_callback{};
+              decltype(&xessIsOptimalDriver) is_optimal_driver{};
+              decltype(&xessGetIntelXeFXVersion) xefx_version{};
+          };
+
+          } // namespace Vulkan::XessRuntime
+
+          #endif
+          '@ -replace "`r", '')
+
+          Save-Source 'video_core/vulkan_common/xess_runtime.h' (@'
+          // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+          // SPDX-License-Identifier: GPL-3.0-or-later
+
+          // Intel's XeSS library (libxess.dll), which the user puts into the "xess" folder of the user
+          // directory. It is loaded only when a game starts with FSR for Ocarina of Time on; without the file
+          // nothing changes. EDEN_OOT_XESS=off leaves it out.
+
+          #pragma once
+
+          #include <optional>
+          #include <string>
+          #include <vector>
+
+          #include "video_core/vulkan_common/vulkan_wrapper.h"
+
+          namespace Vulkan::XessRuntime {
+
+          struct Api;
+
+          /// The library's functions, or null when it is not loaded. They stay valid for good.
+          [[nodiscard]] const Api* Get();
+
+          /// The instance extensions XeSS needs; nothing when XeSS is not wanted, missing or refuses.
+          [[nodiscard]] std::optional<std::vector<std::string>> InstanceExtensions();
+
+          /// Whether the instance made last has all of them.
+          void SetInstanceReady(bool ready);
+          [[nodiscard]] bool IsInstanceReady();
+
+          /// The device extensions XeSS needs; nothing when it can't run on the device.
+          [[nodiscard]] std::optional<std::vector<std::string>> DeviceExtensions(VkInstance instance,
+                                                                                 VkPhysicalDevice physical);
+
+          /// Turns on the device features XeSS needs in the chain that starts at `first`.
+          [[nodiscard]] bool AddDeviceFeatures(VkInstance instance, VkPhysicalDevice physical,
+                                               VkPhysicalDeviceFeatures2& first);
+
+          } // namespace Vulkan::XessRuntime
+          '@ -replace "`r", '')
+
+          Save-Source 'video_core/vulkan_common/xess_runtime.cpp' (@'
+          // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+          // SPDX-License-Identifier: GPL-3.0-or-later
+
+          #include <algorithm>
+          #include <atomic>
+          #include <cstdlib>
+          #include <filesystem>
+          #include <mutex>
+          #include <string_view>
+          #include <system_error>
+
+          #include "common/fs/path_util.h"
+          #include "common/logging.h"
+          #include "common/settings.h"
+          #include "video_core/vulkan_common/xess_runtime.h"
+
+          #ifdef _WIN32
+          #include "video_core/vulkan_common/xess_api.h"
+
+          #include <windows.h>
+          #endif
+
+          namespace Vulkan::XessRuntime {
+          namespace {
+
+          std::atomic_bool instance_ready{};
+
+          #ifdef _WIN32
+
+          struct Library {
+              std::mutex mutex;
+              bool tried{};
+              bool loaded{};
+              Api api{};
+          };
+
+          Library& GetLibrary() {
+              static Library library;
+              return library;
+          }
+
+          bool IsRequested() {
+              static const bool off = [] {
+                  const char* const value = std::getenv("EDEN_OOT_XESS");
+                  return value != nullptr && std::string_view{value} == "off";
+              }();
+              return !off && Settings::values.ocarina_fsr.GetValue();
+          }
+
+          template <typename Function>
+          bool Resolve(HMODULE module, const char* name, Function& function) {
+              function = reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+              return function != nullptr;
+          }
+
+          /// Loads the library once. The module is never freed: contexts and the device use its memory.
+          bool Load() {
+              Library& library = GetLibrary();
+              std::scoped_lock lock{library.mutex};
+              if (library.tried) {
+                  return library.loaded;
+              }
+              std::error_code ec;
+              std::filesystem::path file = std::filesystem::absolute(
+                  Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "xess" / "libxess.dll", ec);
+              file.make_preferred();
+              if (ec || !std::filesystem::is_regular_file(file, ec)) {
+                  // Not remembered: the file may be there at the next game.
+                  LOG_INFO(Render_Vulkan, "XeSS: no libxess.dll in the user folder's xess folder");
+                  return false;
+              }
+              library.tried = true;
+              const HMODULE module = LoadLibraryExW(
+                  file.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+              if (module == nullptr) {
+                  LOG_ERROR(Render_Vulkan, "XeSS: libxess.dll could not be loaded (error {})",
+                            static_cast<u32>(GetLastError()));
+                  return false;
+              }
+              Api& api = library.api;
+              const bool complete =
+                  Resolve(module, "xessGetVersion", api.get_version) &&
+                  Resolve(module, "xessVKGetRequiredInstanceExtensions", api.instance_extensions) &&
+                  Resolve(module, "xessVKGetRequiredDeviceExtensions", api.device_extensions) &&
+                  Resolve(module, "xessVKGetRequiredDeviceFeatures", api.device_features) &&
+                  Resolve(module, "xessVKCreateContext", api.create_context) &&
+                  Resolve(module, "xessVKInit", api.init) &&
+                  Resolve(module, "xessVKExecute", api.execute) &&
+                  Resolve(module, "xessDestroyContext", api.destroy_context) &&
+                  Resolve(module, "xessGetOptimalInputResolution", api.input_resolution) &&
+                  Resolve(module, "xessSetVelocityScale", api.set_velocity_scale) &&
+                  Resolve(module, "xessSetJitterScale", api.set_jitter_scale);
+              if (!complete) {
+                  LOG_ERROR(Render_Vulkan, "XeSS: libxess.dll lacks functions this build calls");
+                  return false;
+              }
+              static_cast<void>(Resolve(module, "xessSetLoggingCallback", api.set_logging_callback));
+              static_cast<void>(Resolve(module, "xessIsOptimalDriver", api.is_optimal_driver));
+              static_cast<void>(Resolve(module, "xessGetIntelXeFXVersion", api.xefx_version));
+              xess_version_t version{};
+              static_cast<void>(api.get_version(&version));
+              LOG_INFO(Render_Vulkan, "XeSS: Intel's library {}.{}.{} loaded", version.major, version.minor,
+                       version.patch);
+              library.loaded = true;
+              return true;
+          }
+
+          std::vector<std::string> Names(const char* const* names, uint32_t count) {
+              std::vector<std::string> list;
+              for (uint32_t i = 0; names != nullptr && i < count; ++i) {
+                  if (names[i] != nullptr) {
+                      list.emplace_back(names[i]);
+                  }
+              }
+              return list;
+          }
+
+          std::string Joined(const std::vector<std::string>& names) {
+              std::string text;
+              for (const std::string& name : names) {
+                  text += (text.empty() ? "" : ", ") + name;
+              }
+              return text.empty() ? "none" : text;
+          }
+
+          template <typename Feature>
+          Feature* Find(const std::vector<VkBaseOutStructure*>& chain, VkStructureType type) {
+              const auto it = std::ranges::find(chain, type, &VkBaseOutStructure::sType);
+              return it == chain.end() ? nullptr : reinterpret_cast<Feature*>(*it);
+          }
+
+          /// Puts what the library asks for in a structure the chain can't hold a second time into ours.
+          void Merge(const std::vector<VkBaseOutStructure*>& own, const VkBaseOutStructure* extra) {
+              VkBool32 int8 = VK_FALSE;
+              VkBool32 float16 = VK_FALSE;
+              VkBool32 dot_product = VK_FALSE;
+              switch (extra->sType) {
+              case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
+                  const auto& features = *reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(extra);
+                  int8 = features.shaderInt8;
+                  float16 = features.shaderFloat16;
+                  break;
+              }
+              case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
+                  dot_product = reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(extra)
+                                    ->shaderIntegerDotProduct;
+                  break;
+              case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
+                  const auto& features =
+                      *reinterpret_cast<const VkPhysicalDeviceShaderFloat16Int8Features*>(extra);
+                  int8 = features.shaderInt8;
+                  float16 = features.shaderFloat16;
+                  break;
+              }
+              case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
+                  dot_product = reinterpret_cast<const VkPhysicalDeviceShaderIntegerDotProductFeatures*>(extra)
+                                    ->shaderIntegerDotProduct;
+                  break;
+              default:
+                  break;
+              }
+              if (auto* const features = Find<VkPhysicalDeviceShaderFloat16Int8Features>(
+                      own, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES)) {
+                  features->shaderInt8 |= int8;
+                  features->shaderFloat16 |= float16;
+              }
+              if (auto* const features = Find<VkPhysicalDeviceShaderIntegerDotProductFeatures>(
+                      own, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES)) {
+                  features->shaderIntegerDotProduct |= dot_product;
+              }
+          }
+
+          #endif
+
+          } // Anonymous namespace
+
+          void SetInstanceReady(bool ready) {
+              instance_ready = ready;
+          }
+
+          bool IsInstanceReady() {
+              return instance_ready;
+          }
+
+          #ifdef _WIN32
+
+          const Api* Get() {
+              Library& library = GetLibrary();
+              std::scoped_lock lock{library.mutex};
+              return library.loaded ? &library.api : nullptr;
+          }
+
+          std::optional<std::vector<std::string>> InstanceExtensions() {
+              if (!IsRequested() || !Load()) {
+                  return std::nullopt;
+              }
+              uint32_t count = 0;
+              uint32_t api_version = 0;
+              const char* const* names = nullptr;
+              const xess_result_t result = Get()->instance_extensions(&count, &names, &api_version);
+              if (result != XESS_RESULT_SUCCESS) {
+                  LOG_WARNING(Render_Vulkan, "XeSS: no instance requirements ({}); using FSR 3.1",
+                              static_cast<int>(result));
+                  return std::nullopt;
+              }
+              std::vector<std::string> list = Names(names, count);
+              LOG_INFO(Render_Vulkan, "XeSS: needs Vulkan {}.{}, instance extensions: {}",
+                       VK_API_VERSION_MAJOR(api_version), VK_API_VERSION_MINOR(api_version), Joined(list));
+              return list;
+          }
+
+          std::optional<std::vector<std::string>> DeviceExtensions(VkInstance instance,
+                                                                   VkPhysicalDevice physical) {
+              const Api* const api = Get();
+              if (api == nullptr) {
+                  return std::nullopt;
+              }
+              uint32_t count = 0;
+              const char* const* names = nullptr;
+              const xess_result_t result = api->device_extensions(instance, physical, &count, &names);
+              if (result != XESS_RESULT_SUCCESS) {
+                  LOG_WARNING(Render_Vulkan, "XeSS: can't run on this device ({}); using FSR 3.1",
+                              static_cast<int>(result));
+                  return std::nullopt;
+              }
+              std::vector<std::string> list = Names(names, count);
+              LOG_INFO(Render_Vulkan, "XeSS: device extensions: {}", Joined(list));
+              return list;
+          }
+
+          bool AddDeviceFeatures(VkInstance instance, VkPhysicalDevice physical,
+                                 VkPhysicalDeviceFeatures2& first) {
+              const Api* const api = Get();
+              if (api == nullptr) {
+                  return false;
+              }
+              std::vector<VkBaseOutStructure*> own;
+              for (auto* node = reinterpret_cast<VkBaseOutStructure*>(&first); node; node = node->pNext) {
+                  own.push_back(node);
+              }
+              void* chain = &first;
+              const xess_result_t result = api->device_features(instance, physical, &chain);
+              std::vector<VkBaseOutStructure*> all;
+              for (auto* node = static_cast<VkBaseOutStructure*>(chain); node; node = node->pNext) {
+                  all.push_back(node);
+              }
+              // Ours in their order again, then what the library added, without a second structure of a kind
+              // or one that holds the features of several of ours.
+              for (size_t i = 0; i < own.size(); ++i) {
+                  own[i]->pNext = i + 1 < own.size() ? own[i + 1] : nullptr;
+              }
+              if (result != XESS_RESULT_SUCCESS) {
+                  LOG_WARNING(Render_Vulkan, "XeSS: the device lacks features it needs ({}); using FSR 3.1",
+                              static_cast<int>(result));
+                  return false;
+              }
+              std::vector<VkBaseOutStructure*> chained = own;
+              size_t merged = 0;
+              for (VkBaseOutStructure* const node : all) {
+                  if (std::ranges::find(own, node) != own.end()) {
+                      continue;
+                  }
+                  const bool collection = node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES ||
+                                          node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES ||
+                                          node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+                  if (collection || std::ranges::find(chained, node->sType, &VkBaseOutStructure::sType) !=
+                                        chained.end()) {
+                      Merge(own, node);
+                      ++merged;
+                      continue;
+                  }
+                  chained.back()->pNext = node;
+                  node->pNext = nullptr;
+                  chained.push_back(node);
+              }
+              LOG_INFO(Render_Vulkan, "XeSS: device features on ({} structures added, {} merged)",
+                       chained.size() - own.size(), merged);
+              return true;
+          }
+
+          #else
+
+          const Api* Get() {
+              return nullptr;
+          }
+
+          std::optional<std::vector<std::string>> InstanceExtensions() {
+              return std::nullopt;
+          }
+
+          std::optional<std::vector<std::string>> DeviceExtensions(VkInstance, VkPhysicalDevice) {
+              return std::nullopt;
+          }
+
+          bool AddDeviceFeatures(VkInstance, VkPhysicalDevice, VkPhysicalDeviceFeatures2&) {
+              return false;
+          }
+
+          #endif
+
+          } // namespace Vulkan::XessRuntime
+          '@ -replace "`r", '')
+
+          Save-Source 'video_core/renderer_vulkan/vk_xess_upscaler.h' (@'
+          // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+          // SPDX-License-Identifier: GPL-3.0-or-later
+
+          // Intel XeSS in place of FSR 3.1 in Ocarina of Time, on Intel's Windows driver and with Intel's
+          // library in the user folder (vulkan_common/xess_runtime.h). It takes the inputs of the FSR 3.1
+          // path, which takes over when XeSS is missing or fails.
+
+          #pragma once
+
+          #include <array>
+          #include <atomic>
+
+          #include "common/common_types.h"
+          #include "video_core/vulkan_common/vulkan_wrapper.h"
+
+          struct _xess_context_handle_t;
+
+          namespace Vulkan {
+
+          class Device;
+          class MemoryAllocator;
+          class Scheduler;
+
+          namespace XessRuntime {
+          struct Api;
+          }
+
+          class XessUpscaler {
+          public:
+              struct Image {
+                  VkImage image;
+                  VkImageView view;
+                  VkFormat format;
+                  VkImageSubresourceRange range;
+                  VkExtent2D size;
+              };
+
+              struct Inputs {
+                  Image color;          ///< Tonemapped (LDR) colour at the render size.
+                  Image depth;          ///< Standard (not reversed) device depth.
+                  Image motion_vectors; ///< Motion to the previous frame, in render pixels.
+                  VkExtent2D render_size;
+                  VkExtent2D upscale_size;
+                  std::array<f32, 2> jitter; ///< Offset the scene was drawn with, in render pixels.
+                  bool reset;
+              };
+
+              /// Whether the device was made with what XeSS needs.
+              [[nodiscard]] static bool IsWanted(const Device& device);
+
+              /// Throws vk::Exception when XeSS can't start on this device.
+              explicit XessUpscaler(const Device& device, Scheduler& scheduler,
+                                    MemoryAllocator& memory_allocator);
+              ~XessUpscaler();
+
+              /// Records one evaluation into the output image (RGBA16F at the upscale size, GENERAL
+              /// layout). False when XeSS can't run (the caller then uses FSR 3.1 from now on).
+              bool Upscale(const Inputs& inputs);
+
+              [[nodiscard]] bool Failed() const noexcept {
+                  return failed.load();
+              }
+              [[nodiscard]] VkImageView OutputView() const noexcept {
+                  return *output_view;
+              }
+
+          private:
+              bool Initialize(VkExtent2D render_size, VkExtent2D upscale_size);
+              void CreateOutput(VkExtent2D upscale_size);
+              [[nodiscard]] bool Fits(VkExtent2D render_size, VkExtent2D upscale_size) const noexcept;
+
+              const Device& device;
+              Scheduler& scheduler;
+              MemoryAllocator& memory_allocator;
+              const XessRuntime::Api* api{};
+              _xess_context_handle_t* context{};
+              VkExtent2D smallest_input{};
+              VkExtent2D largest_input{};
+              VkExtent2D output_size{};
+              vk::Image output_image;
+              vk::ImageView output_view;
+              std::atomic_bool failed{};
+          };
+
+          } // namespace Vulkan
+          '@ -replace "`r", '')
+
+          Save-Source 'video_core/renderer_vulkan/vk_xess_upscaler.cpp' (@'
+          // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+          // SPDX-License-Identifier: GPL-3.0-or-later
+
+          // Intel XeSS for Ocarina of Time. The colour is tonemapped (XESS_INIT_FLAG_LDR_INPUT_COLOR, exposure
+          // 1), the depth is not reversed, the motion is in render pixels towards the previous frame without
+          // the jitter: XeSS's defaults, as for FSR. After upstream's #1754 and Longshot's vk_xess.cpp.
+
+          #include "video_core/renderer_vulkan/vk_xess_upscaler.h"
+
+          #ifdef _WIN32
+
+          #include <chrono>
+          #include <cstdlib>
+          #include <mutex>
+          #include <string_view>
+
+          #include "common/logging.h"
+          #include "video_core/renderer_vulkan/vk_scheduler.h"
+          #include "video_core/vulkan_common/vulkan_device.h"
+          #include "video_core/vulkan_common/vulkan_memory_allocator.h"
+          #include "video_core/vulkan_common/xess_api.h"
+          #include "video_core/vulkan_common/xess_runtime.h"
+
+          namespace Vulkan {
+          namespace {
+
+          constexpr VkFormat XESS_OUTPUT_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
+          constexpr VkImageSubresourceRange XESS_OUTPUT_RANGE{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+          constexpr u32 XESS_FLAGS = XESS_INIT_FLAG_LDR_INPUT_COLOR;
+
+          void XessMessage(const char* message, xess_logging_level_t level) {
+              const std::string_view text = message != nullptr ? message : "";
+              if (level >= XESS_LOGGING_LEVEL_ERROR) {
+                  LOG_ERROR(Render_Vulkan, "XeSS: {}", text);
+              } else {
+                  LOG_WARNING(Render_Vulkan, "XeSS: {}", text);
+              }
+          }
+
+          VkImageMemoryBarrier XessBarrier(VkImage image, const VkImageSubresourceRange& range,
+                                           VkAccessFlags src_access, VkAccessFlags dst_access,
+                                           VkImageLayout old_layout, VkImageLayout new_layout) {
+              return VkImageMemoryBarrier{
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                  .pNext = nullptr,
+                  .srcAccessMask = src_access,
+                  .dstAccessMask = dst_access,
+                  .oldLayout = old_layout,
+                  .newLayout = new_layout,
+                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                  .image = image,
+                  .subresourceRange = range,
+              };
+          }
+
+          xess_vk_image_view_info XessImage(const XessUpscaler::Image& image) {
+              xess_vk_image_view_info info{};
+              info.imageView = image.view;
+              info.image = image.image;
+              info.subresourceRange = image.range;
+              info.format = image.format;
+              info.width = image.size.width;
+              info.height = image.size.height;
+              return info;
+          }
+
+          /// XeSS takes offsets in [-0.5, 0.5]. On Intel's driver the scene is drawn with offsets in [0, 1)
+          /// (OcarinaJitter), so XeSS gets them half a pixel lower: always the same half pixel, which moves
+          /// the picture by it and nothing else.
+          f32 XessJitterShift() {
+              static const f32 shift = [] {
+                  const char* const value = std::getenv("EDEN_OOT_JITTER");
+                  const std::string_view choice = value != nullptr ? value : "";
+                  return choice == "center" || choice == "off" ? 0.0f : 0.5f;
+              }();
+              return shift;
+          }
+
+          } // Anonymous namespace
+
+          bool XessUpscaler::IsWanted(const Device& device) {
+              return device.IsXessEnabled() && XessRuntime::Get() != nullptr;
+          }
+
+          XessUpscaler::XessUpscaler(const Device& device_, Scheduler& scheduler_,
+                                     MemoryAllocator& memory_allocator_)
+              : device{device_}, scheduler{scheduler_}, memory_allocator{memory_allocator_},
+                api{XessRuntime::Get()} {
+              if (api == nullptr) {
+                  throw vk::Exception(VK_ERROR_FEATURE_NOT_PRESENT);
+              }
+              const xess_result_t result =
+                  api->create_context(device.GetInstance(), static_cast<VkPhysicalDevice>(device.GetPhysical()),
+                                      *device.GetLogical(), &context);
+              if (result < XESS_RESULT_SUCCESS || context == nullptr) {
+                  LOG_ERROR(Render_Vulkan, "XeSS: no context on this device ({})", static_cast<int>(result));
+                  context = nullptr;
+                  throw vk::Exception(VK_ERROR_FEATURE_NOT_PRESENT);
+              }
+              if (api->set_logging_callback != nullptr) {
+                  static_cast<void>(
+                      api->set_logging_callback(context, XESS_LOGGING_LEVEL_WARNING, &XessMessage));
+              }
+              static_cast<void>(api->set_velocity_scale(context, 1.0f, 1.0f));
+              static_cast<void>(api->set_jitter_scale(context, 1.0f, 1.0f));
+              xess_version_t xefx{};
+              if (api->xefx_version != nullptr) {
+                  static_cast<void>(api->xefx_version(context, &xefx));
+              }
+              const bool old_driver = api->is_optimal_driver != nullptr &&
+                                      api->is_optimal_driver(context) == XESS_RESULT_WARNING_OLD_DRIVER;
+              LOG_INFO(Render_Vulkan, "XeSS: context made, Intel's XeFX library {}.{}.{}{}", xefx.major,
+                       xefx.minor, xefx.patch, old_driver ? ", an older driver than XeSS wants" : "");
+          }
+
+          XessUpscaler::~XessUpscaler() {
+              if (context != nullptr) {
+                  scheduler.Finish(); // recorded evaluations may still use it
+                  static_cast<void>(api->destroy_context(context));
+              }
+          }
+
+          bool XessUpscaler::Fits(VkExtent2D render_size, VkExtent2D upscale_size) const noexcept {
+              return output_size.width == upscale_size.width && output_size.height == upscale_size.height &&
+                     render_size.width >= smallest_input.width &&
+                     render_size.height >= smallest_input.height &&
+                     render_size.width <= largest_input.width && render_size.height <= largest_input.height;
+          }
+
+          bool XessUpscaler::Initialize(VkExtent2D render_size, VkExtent2D upscale_size) {
+              const xess_2d_t target{upscale_size.width, upscale_size.height};
+              xess_quality_settings_t preset = XESS_QUALITY_SETTING_AA;
+              smallest_input = upscale_size;
+              largest_input = upscale_size;
+              if (render_size.width != upscale_size.width || render_size.height != upscale_size.height) {
+                  // The best preset that takes this render size.
+                  bool found = false;
+                  for (const xess_quality_settings_t candidate :
+                       {XESS_QUALITY_SETTING_ULTRA_QUALITY_PLUS, XESS_QUALITY_SETTING_ULTRA_QUALITY,
+                        XESS_QUALITY_SETTING_QUALITY, XESS_QUALITY_SETTING_BALANCED,
+                        XESS_QUALITY_SETTING_PERFORMANCE, XESS_QUALITY_SETTING_ULTRA_PERFORMANCE}) {
+                      xess_2d_t best{};
+                      xess_2d_t least{};
+                      xess_2d_t most{};
+                      const xess_result_t result =
+                          api->input_resolution(context, &target, candidate, &best, &least, &most);
+                      LOG_INFO(Render_Vulkan, "XeSS: preset {} for {}x{} takes {}x{} to {}x{} ({})",
+                               static_cast<int>(candidate), target.x, target.y, least.x, least.y, most.x,
+                               most.y, static_cast<int>(result));
+                      if (result < XESS_RESULT_SUCCESS || render_size.width < least.x ||
+                          render_size.height < least.y || render_size.width > most.x ||
+                          render_size.height > most.y) {
+                          continue;
+                      }
+                      preset = candidate;
+                      smallest_input = {least.x, least.y};
+                      largest_input = {most.x, most.y};
+                      found = true;
+                      break;
+                  }
+                  if (!found) {
+                      LOG_WARNING(Render_Vulkan, "XeSS: no preset takes {}x{} for {}x{}; using FSR 3.1",
+                                  render_size.width, render_size.height, upscale_size.width,
+                                  upscale_size.height);
+                      return false;
+                  }
+              }
+
+              xess_vk_init_params_t params{};
+              params.outputResolution = target;
+              params.qualitySetting = preset;
+              params.initFlags = XESS_FLAGS;
+              const auto start = std::chrono::steady_clock::now();
+              xess_result_t result{};
+              scheduler.Finish(); // an evaluation with the old settings may still run
+              {
+                  // The library submits its uploads to the device's queues itself.
+                  const auto paused = scheduler.PauseWorker();
+                  std::scoped_lock lock{scheduler.submit_mutex};
+                  result = api->init(context, &params);
+              }
+              const f64 elapsed =
+                  std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - start).count();
+              if (result < XESS_RESULT_SUCCESS) {
+                  LOG_ERROR(Render_Vulkan, "XeSS: could not start for {}x{} -> {}x{} ({}); using FSR 3.1",
+                            render_size.width, render_size.height, upscale_size.width, upscale_size.height,
+                            static_cast<int>(result));
+                  return false;
+              }
+              CreateOutput(upscale_size);
+              LOG_INFO(Render_Vulkan, "XeSS: ready for {}x{} -> {}x{}, preset {}, {:.0f} ms",
+                       render_size.width, render_size.height, upscale_size.width, upscale_size.height,
+                       static_cast<int>(preset), elapsed);
+              return true;
+          }
+
+          void XessUpscaler::CreateOutput(VkExtent2D upscale_size) {
+              if (output_image && output_size.width == upscale_size.width &&
+                  output_size.height == upscale_size.height) {
+                  return;
+              }
+              output_view = {};
+              output_image = memory_allocator.CreateImage(VkImageCreateInfo{
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                  .pNext = nullptr,
+                  .flags = 0,
+                  .imageType = VK_IMAGE_TYPE_2D,
+                  .format = XESS_OUTPUT_FORMAT,
+                  .extent = {upscale_size.width, upscale_size.height, 1},
+                  .mipLevels = 1,
+                  .arrayLayers = 1,
+                  .samples = VK_SAMPLE_COUNT_1_BIT,
+                  .tiling = VK_IMAGE_TILING_OPTIMAL,
+                  .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                  .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                  .queueFamilyIndexCount = 0,
+                  .pQueueFamilyIndices = nullptr,
+                  .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+              });
+              output_view = device.GetLogical().CreateImageView(VkImageViewCreateInfo{
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                  .pNext = nullptr,
+                  .flags = 0,
+                  .image = *output_image,
+                  .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                  .format = XESS_OUTPUT_FORMAT,
+                  .components{},
+                  .subresourceRange = XESS_OUTPUT_RANGE,
+              });
+              output_size = upscale_size;
+              scheduler.RequestOutsideRenderPassOperationContext();
+              scheduler.Record([image = *output_image](vk::CommandBuffer cmdbuf) {
+                  cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                         XessBarrier(image, XESS_OUTPUT_RANGE, 0,
+                                                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
+              });
+          }
+
+          bool XessUpscaler::Upscale(const Inputs& inputs) {
+              if (failed.load()) {
+                  return false;
+              }
+              const bool started = !Fits(inputs.render_size, inputs.upscale_size);
+              if (started && !Initialize(inputs.render_size, inputs.upscale_size)) {
+                  failed = true;
+                  return false;
+              }
+              const Image output{*output_image, *output_view, XESS_OUTPUT_FORMAT, XESS_OUTPUT_RANGE,
+                                 inputs.upscale_size};
+              scheduler.RequestOutsideRenderPassOperationContext();
+              scheduler.Record([this, inputs, output, started](vk::CommandBuffer cmdbuf) {
+                  constexpr VkAccessFlags WRITES =
+                      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                  // The inputs stay in GENERAL otherwise.
+                  const std::array to_read{
+                      XessBarrier(inputs.color.image, inputs.color.range, WRITES, VK_ACCESS_SHADER_READ_BIT,
+                                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                      XessBarrier(inputs.depth.image, inputs.depth.range, WRITES, VK_ACCESS_SHADER_READ_BIT,
+                                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                      XessBarrier(inputs.motion_vectors.image, inputs.motion_vectors.range, WRITES,
+                                  VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                      XessBarrier(output.image, output.range, VK_ACCESS_SHADER_READ_BIT,
+                                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL),
+                  };
+                  cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, {}, {}, to_read);
+
+                  xess_vk_execute_params_t params{};
+                  params.colorTexture = XessImage(inputs.color);
+                  params.velocityTexture = XessImage(inputs.motion_vectors);
+                  params.depthTexture = XessImage(inputs.depth);
+                  params.outputTexture = XessImage(output);
+                  params.jitterOffsetX = inputs.jitter[0] - XessJitterShift();
+                  params.jitterOffsetY = inputs.jitter[1] - XessJitterShift();
+                  params.exposureScale = 1.0f;
+                  params.resetHistory = inputs.reset || started ? 1U : 0U;
+                  params.inputWidth = inputs.render_size.width;
+                  params.inputHeight = inputs.render_size.height;
+                  const xess_result_t result = api->execute(context, *cmdbuf, &params);
+                  if (result < XESS_RESULT_SUCCESS && !failed.exchange(true)) {
+                      LOG_ERROR(Render_Vulkan, "XeSS: evaluation failed ({}); using FSR 3.1",
+                                static_cast<int>(result));
+                  }
+
+                  const std::array back{
+                      XessBarrier(inputs.color.image, inputs.color.range, VK_ACCESS_SHADER_READ_BIT, 0,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+                      XessBarrier(inputs.depth.image, inputs.depth.range, VK_ACCESS_SHADER_READ_BIT, 0,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL),
+                      XessBarrier(inputs.motion_vectors.image, inputs.motion_vectors.range,
+                                  VK_ACCESS_SHADER_READ_BIT, 0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  VK_IMAGE_LAYOUT_GENERAL),
+                      XessBarrier(output.image, output.range, VK_ACCESS_SHADER_WRITE_BIT,
+                                  VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                                  VK_IMAGE_LAYOUT_GENERAL),
+                  };
+                  cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, {}, {}, back);
+              });
+              return true;
+          }
+
+          } // namespace Vulkan
+
+          #else
+
+          namespace Vulkan {
+
+          bool XessUpscaler::IsWanted(const Device&) {
+              return false;
+          }
+
+          XessUpscaler::XessUpscaler(const Device& device_, Scheduler& scheduler_,
+                                     MemoryAllocator& memory_allocator_)
+              : device{device_}, scheduler{scheduler_}, memory_allocator{memory_allocator_} {
+              throw vk::Exception(VK_ERROR_FEATURE_NOT_PRESENT);
+          }
+
+          XessUpscaler::~XessUpscaler() = default;
+
+          bool XessUpscaler::Upscale(const Inputs&) {
+              return false;
+          }
+
+          } // namespace Vulkan
+
+          #endif
+          '@ -replace "`r", '')
+
+          # The instance and the device get what XeSS asks for, only with FSR for Ocarina of Time on and Intel's file there.
+          $path = 'video_core/vulkan_common/vulkan_instance.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "video_core/vulkan_common/vulkan_wrapper.h"
+          #ifdef EGLANTINE_STREAMLINE
+          #include <algorithm>
+          '@ @'
+          #include "video_core/vulkan_common/vulkan_wrapper.h"
+          #include "video_core/vulkan_common/xess_runtime.h"
+          #ifdef EGLANTINE_STREAMLINE
+          #include <algorithm>
+          '@
+          $text = Swap-Text $text @'
+                  if (available && !listed) {
+                      extensions.push_back(name.c_str());
+                  }
+              }
+          #endif
+              return extensions;
+          '@ @'
+                  if (available && !listed) {
+                      extensions.push_back(name.c_str());
+                  }
+              }
+          #endif
+              // What Intel XeSS asks for: all of it or nothing. Static for the same reason.
+              static std::vector<std::string> xess;
+              const auto xess_extensions = XessRuntime::InstanceExtensions();
+              const bool xess_ready =
+                  xess_extensions && std::ranges::all_of(*xess_extensions, [&](const std::string& name) {
+                      return HasExtension(properties, name.c_str());
+                  });
+              XessRuntime::SetInstanceReady(xess_ready);
+              if (xess_ready) {
+                  xess = *xess_extensions;
+                  for (const std::string& name : xess) {
+                      if (std::ranges::none_of(extensions, [&](const char* e) { return name == e; })) {
+                          extensions.push_back(name.c_str());
+                      }
+                  }
+              }
+              return extensions;
+          '@
+          if (-not $text.Contains("#include <string>`n#include `"video_core/vulkan_common/streamline.h`"")) { throw 'string include' }
+          Save-Source $path $text
+
+          $path = 'video_core/vulkan_common/vulkan_device.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+              VkInstance GetInstance() const {
+                  return instance;
+              }
+          '@ @'
+              VkInstance GetInstance() const {
+                  return instance;
+              }
+
+              /// Whether the device was made with what Intel's XeSS library asks for.
+              bool IsXessEnabled() const {
+                  return xess_enabled;
+              }
+          '@
+          $text = Swap-Text $text @'
+              bool host_float16_supported{};             ///< shaderFloat16 for host-only shaders
+          '@ @'
+              bool host_float16_supported{};             ///< shaderFloat16 for host-only shaders
+              bool xess_enabled{};                       ///< Intel XeSS's extensions and features are on
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/vulkan_common/vulkan_device.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "video_core/vulkan_common/vulkan_wrapper.h"
+          '@ @'
+          #include "video_core/vulkan_common/vulkan_wrapper.h"
+          #include "video_core/vulkan_common/xess_runtime.h"
+          '@
+          $text = Swap-Text $text @'
+              logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
+          '@ @'
+              // What Intel XeSS asks of the device (Ocarina of Time). Last, so that no workaround above takes
+              // it away again; the emulator's own shaders keep to float16_math.
+              if (is_intel_windows && XessRuntime::IsInstanceReady()) {
+                  const auto wanted = XessRuntime::DeviceExtensions(instance, physical);
+                  const bool available =
+                      wanted && std::ranges::all_of(*wanted, [&](const std::string& name) {
+                          return supported_extensions.contains(name);
+                      });
+                  if (available && XessRuntime::AddDeviceFeatures(instance, physical, features2)) {
+                      loaded_extensions.insert(wanted->begin(), wanted->end());
+                      xess_enabled = true;
+                  }
+              }
+
+              logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
+          '@
+          Save-Source $path $text
+
+          # XeSS goes where FSR 4 goes on AMD: before FSR 3.1, which stays for when it is missing or fails.
+          $path = 'video_core/renderer_vulkan/vk_ocarina_camera_motion.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          #include "video_core/renderer_vulkan/vk_fsr4_upscaler.h"
+          '@ @'
+          #include "video_core/renderer_vulkan/vk_fsr4_upscaler.h"
+          #include "video_core/renderer_vulkan/vk_xess_upscaler.h"
+          '@
+          $text = Swap-Text $text @'
+                  if (!Fsr3Upscaler::IsSupported(device)) {
+                      throw vk::Exception(VK_ERROR_FEATURE_NOT_PRESENT);
+                  }
+          '@ @'
+                  if (XessUpscaler::IsWanted(device)) {
+                      try {
+                          xess = std::make_unique<XessUpscaler>(device, scheduler, allocator);
+                      } catch (const vk::Exception& error) {
+                          LOG_WARNING(Render_Vulkan, "Ocarina XeSS unavailable ({}); using FSR 3.1",
+                                      error.what());
+                      }
+                  }
+                  if (!Fsr3Upscaler::IsSupported(device)) {
+                      throw vk::Exception(VK_ERROR_FEATURE_NOT_PRESENT);
+                  }
+          '@
+          $text = Swap-Text $text @'
+              std::unique_ptr<Fsr4Upscaler> fsr4;
+          '@ @'
+              std::unique_ptr<Fsr4Upscaler> fsr4;
+              std::unique_ptr<XessUpscaler> xess;
+          '@
+          $text = Swap-Text $text @'
+              bool output_fsr4{};
+          '@ @'
+              bool output_fsr4{};
+              bool output_xess{}; ///< The same for XeSS.
+          '@
+          $text = Swap-Text $text @'
+                  if (output_fsr4) return fsr4->OutputView();
+          '@ @'
+                  if (output_fsr4) return fsr4->OutputView();
+                  if (output_xess) return xess->OutputView();
+          '@
+          $text = Swap-Text $text @'
+              if (state.fsr && !used_fsr4) {
+          '@ @'
+              bool used_xess = false;
+              if (state.xess && !state.xess->Failed() && !used_fsr4) {
+                  const auto now = std::chrono::steady_clock::now();
+                  const f32 elapsed = state.last_evaluation
+                      ? std::chrono::duration<f32, std::milli>(now - *state.last_evaluation).count() : 16.67f;
+                  const bool xess_reset =
+                      reset || elapsed > VideoCommon::OcarinaHistoryStallMs || !state.output_xess;
+                  used_xess = state.xess->Upscale({
+                      .color = {*resources.color, *resources.color_view, LIVE_COLOR_FORMAT, COLOR_RANGE,
+                                extent},
+                      .depth = {depth_image, depth, VK_FORMAT_D32_SFLOAT, DEPTH_RANGE, depth_extent},
+                      .motion_vectors = {*resources.motion, *resources.motion_view, MOTION_FORMAT,
+                                         COLOR_RANGE, extent},
+                      .render_size = extent,
+                      .upscale_size = output_extent,
+                      .jitter = jitter,
+                      .reset = xess_reset,
+                  });
+                  if (used_xess) {
+                      state.last_evaluation = now;
+                      static const bool trace = std::getenv("EDEN_NX2_DLSS_CONTRACT_TRACE") != nullptr;
+                      if (trace || frame % 120 == 0 || xess_reset) {
+                          LOG_INFO(Render_Vulkan,
+                                   "Ocarina XeSS evaluated frame={} {}x{} -> {}x{} reset={} "
+                                   "jitter=({:.3f},{:.3f})",
+                                   frame, extent.width, extent.height, output_extent.width,
+                                   output_extent.height, xess_reset, jitter[0], jitter[1]);
+                      }
+                  }
+              }
+              if (state.fsr && !used_fsr4 && !used_xess) {
+          '@
+          $text = Swap-Text $text @'
+                  // Taking over from FSR 4: FSR 3.1 has no history of the frames FSR 4 drew.
+                  const bool fsr_reset =
+                      reset || elapsed > VideoCommon::OcarinaHistoryStallMs || state.output_fsr4;
+          '@ @'
+                  // Taking over from FSR 4 or XeSS: FSR 3.1 has no history of the frames they drew.
+                  const bool fsr_reset = reset || elapsed > VideoCommon::OcarinaHistoryStallMs ||
+                                         state.output_fsr4 || state.output_xess;
+          '@
+          $text = Swap-Text $text @'
+              state.output_fsr4 = used_fsr4;
+          '@ @'
+              state.output_fsr4 = used_fsr4;
+              state.output_xess = used_xess;
+          '@
+          $text = Swap-Text $text '[[maybe_unused]] VkExtent2D depth_extent) {' 'VkExtent2D depth_extent) {'
+          Save-Source $path $text
+
+          git diff --stat | Select-Object -Last 1
+
       - name: Exclude build directories from Windows Defender
         shell: pwsh
         run: |
@@ -8478,8 +9539,8 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-v7-v1-
             base650-v6m-v1-
-            base650-v6g-v1-
             base650-v6f-v1-
             base650-v6e-v1-
             base650-v6d-v1-
