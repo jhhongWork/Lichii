@@ -20,6 +20,7 @@ name: nnk-build
 # slowly (a GPU in a USB4 dock), the library search finds Korean and numbers, two hide-game fixes.
 # v6g: v6f, and states also keep the events and the video channels of the driver service (NieR:Automata).
 # v6h: v6g, with the fixes of the code review of 2026-12-28 (graphics and system, see the two last edit steps).
+# v7: v6m with steady picture edges in Ocarina of Time on Intel graphics, and #4187 (the last edit step).
 # v6m: v6k with official fixes of 28 and 29 December (the last edit step).
 # v6k: v6j with the fixes of the fifth and sixth review rounds (the last edit steps).
 # v6j: v6i with the fixes of the fourth review round and a library window that keeps its place (the three last edit steps).
@@ -47,7 +48,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: v6m
+          - variant: v7
             later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
             picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
     env:
@@ -8218,6 +8219,154 @@ jobs:
           Save-Source $path $text
           git diff --stat | Select-Object -Last 1
 
+      - name: Steady the picture edges in Ocarina of Time, name every topology
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = New-Object Text.UTF8Encoding $false
+          $Root = $env:GITHUB_WORKSPACE
+          function Read-Source($path) { [IO.File]::ReadAllText("$Root/src/$path") }
+          function Save-Source($path, $text) { [IO.File]::WriteAllText("$Root/src/$path", $text, $enc) }
+          function Swap-Text($text, $old, $new, $times = 1) {
+              $old = $old -replace "`r", ''
+              $new = $new -replace "`r", ''
+              $found = ([regex]::Matches($text, [regex]::Escape($old))).Count
+              if ($found -ne $times) { throw "expected $times, found $found : $old" }
+              $text.Replace($old, $new)
+          }
+
+          # Our own: with FSR in Ocarina of Time the last row and column of the handheld picture flicker on Intel's Windows
+          # driver. Its scene offsets get the range that AMD's drivers have. EDEN_OOT_JITTER=center, edge or off picks another way.
+          $path = 'video_core/renderer_vulkan/vk_rasterizer.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+                          const auto driver = device.GetDriverID();
+                          want = VideoCommon::OcarinaJitter(index, driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
+                                                                       driver == VK_DRIVER_ID_AMD_OPEN_SOURCE);
+                          oot_jitter_frame = render_trace_frame;
+          '@ @'
+                          // For tests: "center" and "edge" choose the range of the offsets, "off" leaves
+                          // them out.
+                          static const std::string_view choice = [] {
+                              const char* const value = std::getenv("EDEN_OOT_JITTER");
+                              return value != nullptr ? std::string_view{value} : std::string_view{};
+                          }();
+                          const auto driver = device.GetDriverID();
+                          const bool truncated_edges =
+                              choice == "edge" ||
+                              (choice != "center" && (driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
+                                                      driver == VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+                                                      driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS));
+                          if (choice != "off") {
+                              want = VideoCommon::OcarinaJitter(index, truncated_edges);
+                          }
+                          oot_jitter_frame = render_trace_frame;
+          '@
+          Save-Source $path $text
+
+          $path = 'video_core/ocarina_camera.h'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          /// of every jittered draw there; on those drivers the offsets stay in [0, 1) instead of
+          /// [-0.5, 0.5).
+          '@ @'
+          /// of every jittered draw there; on those drivers the offsets stay in [0, 1) instead of
+          /// [-0.5, 0.5). So they do on Intel's Windows driver, where the same edges flickered.
+          '@
+          Save-Source $path $text
+
+          # #4187: a topology override with a legacy number (0x1001 and up) draws the shape that it names, and an unknown one keeps
+          # the draw's own shape. They were passed on as shapes that do not exist.
+          $path = 'video_core/engines/draw_manager.cpp'
+          $text = Read-Source $path
+          $text = Swap-Text $text @'
+          namespace Tegra::Engines {
+          namespace {
+
+          void TraceSuppressedDraw(
+          '@ @'
+          namespace Tegra::Engines {
+          namespace {
+
+          /// The topology a draw uses when the separate topology register is in effect. The override has its
+          /// own numbers: points, lines and line strips are one higher than in draw.begin, and the legacy
+          /// values (0x1001 and up) name the same shapes again. A value with no shape keeps the draw's own.
+          [[nodiscard]] constexpr Maxwell3D::Regs::PrimitiveTopology OverriddenTopology(
+              Maxwell3D::Regs::PrimitiveTopologyOverride value, Maxwell3D::Regs::PrimitiveTopology own) {
+              using Override = Maxwell3D::Regs::PrimitiveTopologyOverride;
+              using Topology = Maxwell3D::Regs::PrimitiveTopology;
+              switch (value) {
+              case Override::None:
+                  return own;
+              case Override::Points:
+              case Override::LegacyPoints:
+                  return Topology::Points;
+              case Override::Lines:
+              case Override::LegacyLines:
+              case Override::LegacyLinesImm:
+              case Override::LegacyIndexedLines:
+              case Override::LegacyIndexedLines2:
+                  return Topology::Lines;
+              case Override::LineStrip:
+              case Override::LegacyLineStrip:
+              case Override::LegacyIndexedLineStrip:
+                  return Topology::LineStrip;
+              case Override::Triangles:
+              case Override::LegacyTriangles:
+              case Override::LegacyIndexedTriangles:
+              case Override::LegacyIndexedTriangles2:
+                  return Topology::Triangles;
+              case Override::TriangleStrip:
+              case Override::LegacyTriangleStrip:
+              case Override::LegacyIndexedTriangleStrip:
+                  return Topology::TriangleStrip;
+              case Override::LegacyTriangleFan:
+              case Override::LegacyIndexedTriangleFan:
+              case Override::LegacyTriangleFanImm:
+                  return Topology::TriangleFan;
+              case Override::LinesAdjacency:
+                  return Topology::LinesAdjacency;
+              case Override::LineStripAdjacency:
+                  return Topology::LineStripAdjacency;
+              case Override::TrianglesAdjacency:
+                  return Topology::TrianglesAdjacency;
+              case Override::TriangleStripAdjacency:
+                  return Topology::TriangleStripAdjacency;
+              case Override::Patches:
+                  return Topology::Patches;
+              }
+              return own;
+          }
+
+          void TraceSuppressedDraw(
+          '@
+          $text = Swap-Text $text @'
+                  switch (maxwell3d.regs.topology_override) {
+                  case Maxwell3D::Regs::PrimitiveTopologyOverride::None:
+                      break;
+                  case Maxwell3D::Regs::PrimitiveTopologyOverride::Points:
+                      draw_state.topology = Maxwell3D::Regs::PrimitiveTopology::Points;
+                      break;
+                  case Maxwell3D::Regs::PrimitiveTopologyOverride::Lines:
+                      draw_state.topology = Maxwell3D::Regs::PrimitiveTopology::Lines;
+                      break;
+                  case Maxwell3D::Regs::PrimitiveTopologyOverride::LineStrip:
+                      draw_state.topology = Maxwell3D::Regs::PrimitiveTopology::LineStrip;
+                      break;
+                  default:
+                      draw_state.topology = Maxwell3D::Regs::PrimitiveTopology(maxwell3d.regs.topology_override);
+                      break;
+                  }
+                  break;
+          '@ @'
+                  draw_state.topology =
+                      OverriddenTopology(maxwell3d.regs.topology_override, draw_state.topology);
+                  break;
+          '@
+          Save-Source $path $text
+
+          git diff --stat | Select-Object -Last 1
+
       - name: Exclude build directories from Windows Defender
         shell: pwsh
         run: |
@@ -8285,6 +8434,7 @@ jobs:
           key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             base650-${{ matrix.variant }}-v1-
+            base650-v6m-v1-
             base650-v6h-v1-
             base650-v6g-v1-
             base650-v6f-v1-
