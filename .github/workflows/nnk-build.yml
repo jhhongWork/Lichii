@@ -11139,7 +11139,7 @@ jobs:
       file=$(cygpath -u "$RUNNER_TEMP")/oot-650base.ps1
       curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$file" \
         "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/oot-650base.ps1"
-      echo "533ac624b43f3c9fcb8307a98a16e98fc23e952c178c0b0fa80bddc46594c00c  $file" | sha256sum -c -
+      echo "1375f69b9575467dabd85689f00f7f78be3d55ab26a74914674caeccc1bbc8ab  $file" | sha256sum -c -
       pwsh -NoProfile -File "$(cygpath -w "$file")" -Root "$GITHUB_WORKSPACE"
       git diff --stat | tail -n 1
 

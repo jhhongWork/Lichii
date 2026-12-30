@@ -1106,4 +1106,5 @@ $text = Swap-Text $text @'
             break;
         }
 '@
-Save-Source $path $text'Ocarina: FSR 4 on Intel graphics through fsr4-vk, its version in the bar, no motion for single grass blades'
+Save-Source $path $text
+'Ocarina: FSR 4 on Intel graphics through fsr4-vk, its version in the bar, no motion for single grass blades'
