@@ -9,6 +9,7 @@
 # 8. More of those switches (width32, demote, shuffle) and a frame dump of frames in a row.
 # 9. Test switches for XeSS in Ocarina (xnojitter, xjitterhalf, xmask, xhdr, xskin, xdepth).
 # 10. XeSS in Ocarina without the sub-pixel offsets and with the other skinned meshes' motion (tests: xjitter, xnoskin).
+# 11. FlyHigh gives way to optical flow after four misses within a minute (a GPU too slow for it).
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -1972,3 +1973,47 @@ $text = Swap-Text $text @'
 '@
 Save-Source $path $text
 'Ocarina: XeSS without the sub-pixel offsets and with the motion of the other skinned meshes (tests: xjitter, xnoskin)'
+
+# ---- 11. FlyHigh on a GPU too slow for it (the Arc 140V in Ocarina of Time, 2026-12-31): it finishes a frame now and
+#      then, which ended every row of misses, so it never gave way to optical flow and showed 1 to 5 made frames a
+#      second where optical flow shows about 10 (v5 went to optical flow at the first miss). Now the misses of the
+#      last minute count too: the fourth of them hands the session to optical flow. A hitch gives one or two.
+$path = 'video_core/renderer_vulkan/present/flyhigh_frame_gen.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    u32 misses_in_a_row{};
+'@ @'
+    u32 misses_in_a_row{};
+    // The misses since misses_since, which is at most MISS_WINDOW ago.
+    u32 misses_lately{};
+    std::chrono::steady_clock::time_point misses_since{};
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/present/flyhigh_frame_gen.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+constexpr u32 MAX_MISSES_IN_A_ROW = 5;
+'@ @'
+constexpr u32 MAX_MISSES_IN_A_ROW = 5;
+// A GPU too slow for FlyHigh still finishes a frame now and then, which ends a row of misses: so
+// the misses of the last minute count as well.
+constexpr u32 MAX_MISSES_LATELY = 4;
+constexpr auto MISS_WINDOW = std::chrono::seconds{60};
+'@
+$text = Swap-Text $text @'
+        ++misses;
+        if (++misses_in_a_row >= MAX_MISSES_IN_A_ROW) {
+'@ @'
+        ++misses;
+        if (now - misses_since > MISS_WINDOW) {
+            misses_since = now;
+            misses_lately = 0;
+        }
+        if (++misses_lately >= MAX_MISSES_LATELY) {
+            Fail(fmt::format("{} deadlines missed within a minute", misses_lately));
+        }
+        if (++misses_in_a_row >= MAX_MISSES_IN_A_ROW) {
+'@
+Save-Source $path $text
+'FlyHigh: gives way to optical flow after four misses within a minute'
