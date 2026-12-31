@@ -26,6 +26,7 @@ name: nnk-build
 # After its first plays: oot-650base.ps1 beside this file (steady FSR 4 on AMD, the menu picture, more motion).
 # After its second plays: FSR 4 on Intel graphics through fsr4-vk (fsr4-windows.sh beside this file).
 # Then: test switches for the grass on Intel graphics; the download is named customized-build.
+# Then: more of those switches and a frame dump of frames in a row.
 # v6m: v6k with official fixes of 28 and 29 December (the last edit step).
 # v6k: v6j with the fixes of the fifth and sixth review rounds (the last edit steps).
 # v6j: v6i with the fixes of the fourth review round and a library window that keeps its place (the three last edit steps).
@@ -11140,7 +11141,7 @@ jobs:
       file=$(cygpath -u "$RUNNER_TEMP")/oot-650base.ps1
       curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$file" \
         "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/oot-650base.ps1"
-      echo "71e66253d64416594342cd68a4fc22714e346a4fa90eadf66ae77d6c35e25218  $file" | sha256sum -c -
+      echo "001ae2ea06e84e126091df9fc089d6475371e18b9bdfe251340cf42c4e9f377e  $file" | sha256sum -c -
       pwsh -NoProfile -File "$(cygpath -w "$file")" -Root "$GITHUB_WORKSPACE"
       git diff --stat | tail -n 1
 

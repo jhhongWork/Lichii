@@ -6,6 +6,7 @@
 # 4. The motion of every skinned mesh drawn like Link's body, not of the body alone.
 # 5. FSR 4 on Intel graphics through fsr4-vk. 6. No motion for single grass blades.
 # 7. Test switches for the grass on Intel's built-in graphics (EDEN_NX2_ARC_TEST).
+# 8. More of those switches (width32, demote, shuffle) and a frame dump of frames in a row.
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -1186,3 +1187,111 @@ $text = Swap-Text $text @'
 '@
 Save-Source $path $text
 'Ocarina: test switches for the grass on Intel graphics (EDEN_NX2_ARC_TEST)'
+
+# ---- 8. More test switches for the grass on Intel's built-in graphics (EDEN_NX2_ARC_TEST, nothing changes without it):
+#   width32  every mesh, task and compute stage asks for the guest's 32-wide subgroup, not only the ones that use warp operations
+#            (Intel may pick 16 otherwise; the first start with it can compile for minutes)
+#   demote   conditional discards are gathered at the end of the fragment shader, as on AMD's drivers
+#   shuffle  fragment shuffles go through the broadcast loop, as on AMD's driver
+$path = 'video_core/renderer_vulkan/vk_graphics_pipeline.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+'@ @'
+#include "video_core/arc_test.h"
+#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+'@
+$text = Swap-Text $text @'
+                                   info.uses_subgroup_shuffles || info.uses_subgroup_mask;
+        const bool force_warp_size = !emulated_vertex && uses_warp_ops && device.IsExtSubgroupSizeControlSupported() &&
+'@ @'
+                                   info.uses_subgroup_shuffles || info.uses_subgroup_mask ||
+                                   VideoCommon::ArcTest("width32");
+        const bool force_warp_size = !emulated_vertex && uses_warp_ops && device.IsExtSubgroupSizeControlSupported() &&
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_compute_pipeline.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+'@ @'
+#include "video_core/arc_test.h"
+#include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+'@
+$text = Swap-Text $text @'
+                                   info.uses_quad_shuffles || info.uses_fswzadd ||
+                                   uses_cooperative_matrix;
+'@ @'
+                                   info.uses_quad_shuffles || info.uses_fswzadd ||
+                                   uses_cooperative_matrix || VideoCommon::ArcTest("width32");
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_pipeline_cache.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+'@ @'
+#include "video_core/arc_test.h"
+#include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+'@
+$text = Swap-Text $text @'
+        .has_broken_spirv_fragment_shuffle = driver_id == VK_DRIVER_ID_AMD_PROPRIETARY,
+'@ @'
+        .has_broken_spirv_fragment_shuffle = driver_id == VK_DRIVER_ID_AMD_PROPRIETARY ||
+                                             VideoCommon::ArcTest("shuffle"),
+'@
+$text = Swap-Text $text @'
+                                driver_id == VK_DRIVER_ID_SAMSUNG_PROPRIETARY,
+        .support_snorm_render_buffer = true,
+'@ @'
+                                driver_id == VK_DRIVER_ID_SAMSUNG_PROPRIETARY ||
+                                VideoCommon::ArcTest("demote"),
+        .support_snorm_render_buffer = true,
+'@
+Save-Source $path $text
+
+# Frame dump: EDEN_NX2_FRAME_DUMP_FRAMES=<n> also captures the frames right after the first, each into its own folder
+# (<dir>_2, <dir>_3 ...), to compare one frame with the next on each graphics card.
+$path = 'video_core/renderer_vulkan/vk_frame_dump.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+                 .summary = true,
+                 .truncated = truncated});
+        return;
+'@ @'
+                 .summary = true,
+                 .truncated = truncated});
+        {
+            // EDEN_NX2_FRAME_DUMP_FRAMES: the frames right after the first go into <dir>_2, <dir>_3 ...
+            static u32 dump_more = [] {
+                const char* const env_frames = std::getenv("EDEN_NX2_FRAME_DUMP_FRAMES");
+                const unsigned long wanted = env_frames ? std::strtoul(env_frames, nullptr, 10) : 1UL;
+                return static_cast<u32>(wanted > 1UL ? (wanted < 8UL ? wanted : 8UL) - 1UL : 0UL);
+            }();
+            static u32 dump_taken = 1;
+            static const std::filesystem::path dump_first = directory;
+            if (dump_more == 0 || schedule.CaptureId() != 0) {
+                return;
+            }
+            --dump_more;
+            ++dump_taken;
+            std::filesystem::path dump_next = dump_first;
+            dump_next += fmt::format("_{}", dump_taken);
+            Arm({.id = 0,
+                 .directory = std::move(dump_next),
+                 .sampled = schedule.Sampled(),
+                 .buffers = schedule.Buffers(),
+                 .shaders = schedule.Shaders(),
+                 .raw = write_raw,
+                 .size_cap = size_cap,
+                 .preview_max = preview_max,
+                 .preview_jpeg = preview_jpeg});
+            if (schedule.Tick(elapsed) != FrameDumpSchedule::Step::Start) {
+                return;
+            }
+        }
+        break;
+'@
+Save-Source $path $text
