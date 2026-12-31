@@ -8,6 +8,7 @@
 # 7. Test switches for the grass on Intel's built-in graphics (EDEN_NX2_ARC_TEST).
 # 8. More of those switches (width32, demote, shuffle) and a frame dump of frames in a row.
 # 9. Test switches for XeSS in Ocarina (xnojitter, xjitterhalf, xmask, xhdr, xskin, xdepth).
+# 10. XeSS in Ocarina without the sub-pixel offsets and with the other skinned meshes' motion (tests: xjitter, xnoskin).
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -1772,3 +1773,202 @@ $text = Swap-Text $text @'
 '@
 Save-Source $path $text
 'Ocarina: test switches for XeSS (EDEN_NX2_ARC_TEST: xnojitter, xjitterhalf, xmask, xhdr, xskin, xdepth)'
+
+# ---- 10. XeSS in Ocarina of Time takes what the tests of section 9 found on the Arc (2026-12-31), without a variable:
+#      the scene is drawn without the sub-pixel offsets and XeSS is told none, as FSR 4 has it since section 1 (the lit
+#      hat, sword and clothes flickered less), and the skinned meshes of other vertex layouts than Link's get their own
+#      motion (the bunny hood's ears left no trail in a slow turn). Both only where XeSS draws the picture: FSR 4,
+#      FSR 3.1 and DLSS stay as they are. EDEN_OOT_JITTER=center, edge or on still draws the offsets, off draws none.
+#   xjitter      (new) XeSS as before this section: the offsets are drawn and XeSS is told them half a pixel lower
+#   xjitterhalf  as in section 9; it draws the offsets for XeSS like xjitter
+#   xnojitter    as in section 9: no offsets with any upscaler, whatever else is set
+#   xnoskin      (new) XeSS as before this section: only the meshes of Link's layout have their own motion
+#   xskin        as in section 9: the other layouts with every upscaler (it wins over xnoskin)
+$path = 'video_core/renderer_vulkan/vk_ocarina_camera_motion.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    [[nodiscard]] bool UsesFsr4() const;
+'@ @'
+    [[nodiscard]] bool UsesFsr4() const;
+    /// XeSS makes the picture: FSR 4 does not, and XeSS is there and has not failed.
+    [[nodiscard]] bool UsesXess() const;
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_ocarina_camera_motion.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    bool UsesFsr4() const {
+        return fsr4 && !fsr4->Failed();
+    }
+'@ @'
+    bool UsesFsr4() const {
+        return fsr4 && !fsr4->Failed();
+    }
+
+    /// What Record asks before it gives a frame to XeSS.
+    bool UsesXess() const {
+        return xess && !xess->Failed() && !UsesFsr4();
+    }
+'@
+$text = Swap-Text $text @'
+bool OcarinaUpscaler::UsesFsr4() const {
+    return impl->UsesFsr4();
+}
+'@ @'
+bool OcarinaUpscaler::UsesFsr4() const {
+    return impl->UsesFsr4();
+}
+
+bool OcarinaUpscaler::UsesXess() const {
+    return impl->UsesXess();
+}
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_xess_upscaler.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+        // For tests (EDEN_NX2_ARC_TEST=xnojitter): no offsets are drawn, so nothing is taken off.
+        const bool unshifted =
+            choice == "center" || choice == "off" || VideoCommon::ArcTest("xnojitter");
+        return unshifted ? 0.0f : 0.5f;
+'@ @'
+        // Unless EDEN_OOT_JITTER asks for them no offsets are drawn for XeSS, so nothing is taken
+        // off (UpdateOcarinaJitter in vk_rasterizer.cpp decides the same way). For tests
+        // (EDEN_NX2_ARC_TEST): "xjitter" and "xjitterhalf" draw them as before, "xnojitter"
+        // leaves them out whatever else is set.
+        const bool undrawn = choice.empty() && !VideoCommon::ArcTest("xjitter") &&
+                             !VideoCommon::ArcTest("xjitterhalf");
+        const bool unshifted = choice == "center" || choice == "off" || undrawn ||
+                               VideoCommon::ArcTest("xnojitter");
+        return unshifted ? 0.0f : 0.5f;
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_rasterizer.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+        u32 skin_stride{48};
+        std::array<SkinInput, 4> skin{};
+'@ @'
+        u32 skin_stride{48};
+        std::array<SkinInput, 4> skin{};
+        /// Taken only because the other layouts are (oot_skins_taken, or the test "xskin"):
+        /// another layout than Link's, or Link's with its bones one bank further.
+        bool skin_other{};
+'@
+$text = Swap-Text $text @'
+    std::vector<OcarinaActorPose> oot_actors;
+    std::vector<OcarinaActorPose> oot_previous_actors;
+'@ @'
+    std::vector<OcarinaActorPose> oot_actors;
+    std::vector<OcarinaActorPose> oot_previous_actors;
+    /// The skinned meshes of other vertex layouts than Link's are taken too: where XeSS draws
+    /// the picture. ReadOcarinaActors decides it with each frame it reads; the draws after it,
+    /// on either thread, take theirs by it.
+    std::atomic<bool> oot_skins_taken{};
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_rasterizer.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    // For tests (EDEN_NX2_ARC_TEST=xskin): the vertices of other sizes too.
+    static const bool other_skins = VideoCommon::ArcTest("xskin");
+'@ @'
+    // The vertices of other sizes too where XeSS draws the picture (ReadOcarinaActors decides),
+    // and for tests (EDEN_NX2_ARC_TEST=xskin) with every upscaler.
+    static const bool skins_forced = VideoCommon::ArcTest("xskin");
+    const bool other_skins = skins_forced || oot_skins_taken.load(std::memory_order_relaxed);
+'@
+$text = Swap-Text $text @'
+                // Where FSR 3.1 or XeSS took over, they get them.
+                // For tests (EDEN_NX2_ARC_TEST): "xnojitter" leaves the offsets out with every
+                // upscaler, "xjitterhalf" lets them reach half as far about their middle.
+                static const bool test_steady = VideoCommon::ArcTest("xnojitter");
+                static const bool test_half = VideoCommon::ArcTest("xjitterhalf");
+                const bool steady =
+                    test_steady || (choice.empty() && oot_live_dlss && oot_live_dlss->UsesFsr4());
+'@ @'
+                // XeSS has them left out too: with them the lit hat, sword and clothes flickered
+                // on the Arc as well. Any EDEN_OOT_JITTER but "off" keeps them there for it.
+                // Where FSR 3.1 took over, it gets them.
+                // For tests (EDEN_NX2_ARC_TEST): "xnojitter" leaves the offsets out with every
+                // upscaler, "xjitterhalf" lets them reach half as far about their middle, and
+                // that one or "xjitter" draws them for XeSS as before (XessJitterShift in
+                // vk_xess_upscaler.cpp decides the same way).
+                static const bool test_steady = VideoCommon::ArcTest("xnojitter");
+                static const bool test_half = VideoCommon::ArcTest("xjitterhalf");
+                static const bool xess_jittered = test_half || VideoCommon::ArcTest("xjitter");
+                const bool steady =
+                    test_steady ||
+                    (choice.empty() && oot_live_dlss &&
+                     (oot_live_dlss->UsesFsr4() ||
+                      (!xess_jittered && oot_live_dlss->UsesXess())));
+'@
+$text = Swap-Text $text @'
+    // For tests (EDEN_NX2_ARC_TEST=xskin): the skinned meshes of other vertex layouts are taken
+    // too. Where their weights (inputs 4 and 5, bytes) and their joints (inputs 6 and 7, bytes
+    // or words) lie is noted here, and ReadOcarinaActor brings them into Link's layout.
+    static const bool other_skins = VideoCommon::ArcTest("xskin");
+'@ @'
+    // Where XeSS draws the picture (ReadOcarinaActors decides), and for tests
+    // (EDEN_NX2_ARC_TEST=xskin) with every upscaler, the skinned meshes of other vertex layouts
+    // are taken too. Where their weights (inputs 4 and 5, bytes) and their joints (inputs 6 and
+    // 7, bytes or words) lie is noted here, and ReadOcarinaActor brings them into Link's layout.
+    // Asked once for the whole draw: the pose says by what it was taken (skin_other).
+    static const bool skins_forced = VideoCommon::ArcTest("xskin");
+    const bool other_skins = skins_forced || oot_skins_taken.load(std::memory_order_relaxed);
+'@
+$text = Swap-Text $text @'
+    pose.skin_stride = vertex_bytes;
+    pose.skin = skin_inputs;
+'@ @'
+    pose.skin_stride = vertex_bytes;
+    pose.skin = skin_inputs;
+    pose.skin_other = !links_layout;
+'@
+$text = Swap-Text $text @'
+        // For tests (xskin): some programs keep the bones one bank further (the survey in the log).
+        if (index == 7 && size == 13568 && !bones_found) {
+            device_memory.ReadBlockUnsafe(binding.device_addr, pose.bones.data(), sizeof(pose.bones));
+            bones_found = true;
+        }
+'@ @'
+        // With the other layouts: some programs keep the bones one bank further (the survey in
+        // the log).
+        if (index == 7 && size == 13568 && !bones_found) {
+            device_memory.ReadBlockUnsafe(binding.device_addr, pose.bones.data(), sizeof(pose.bones));
+            bones_found = true;
+            pose.skin_other = true;
+        }
+'@
+$text = Swap-Text $text @'
+void RasterizerVulkan::ReadOcarinaActors(std::vector<OcarinaActorMesh>& meshes) {
+    const bool noted = render_trace_frame % 600 == 0;
+'@ @'
+void RasterizerVulkan::ReadOcarinaActors(std::vector<OcarinaActorMesh>& meshes) {
+    const bool noted = render_trace_frame % 600 == 0;
+    // The skinned meshes of other vertex layouts than Link's have their own motion where XeSS
+    // draws the picture: without it the bunny hood's ears left trails there. Decided here with
+    // each frame, where the upscaler is known, for the draws that follow. For tests
+    // (EDEN_NX2_ARC_TEST): "xskin" takes them with every upscaler, "xnoskin" with none.
+    static const bool skins_forced = VideoCommon::ArcTest("xskin");
+    static const bool skins_for_xess = !VideoCommon::ArcTest("xnoskin");
+    const bool skins_now =
+        skins_forced || (skins_for_xess && oot_live_dlss && oot_live_dlss->UsesXess());
+    oot_skins_taken.store(skins_now, std::memory_order_relaxed);
+'@
+$text = Swap-Text $text @'
+            const bool read = before != nullptr &&
+                              (bytes < 6'000'000 || now.index_count == OOT_LINK_INDICES) &&
+                              ReadOcarinaActor(now, *before, mesh);
+'@ @'
+            // What was taken for XeSS is left out once another upscaler draws the picture.
+            const bool read = before != nullptr && (skins_now || !now.skin_other) &&
+                              (bytes < 6'000'000 || now.index_count == OOT_LINK_INDICES) &&
+                              ReadOcarinaActor(now, *before, mesh);
+'@
+Save-Source $path $text
+'Ocarina: XeSS without the sub-pixel offsets and with the motion of the other skinned meshes (tests: xjitter, xnoskin)'
