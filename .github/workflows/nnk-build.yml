@@ -11220,7 +11220,6 @@ jobs:
         base650-v6e-v1-
         base650-v6d-v1-
         base650-v6-v1-
-        base650-v5-v1-
         base650-
 
   - name: Configure
