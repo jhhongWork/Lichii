@@ -5,6 +5,7 @@
 # 3. The grass motion takes only the programs that read the pool alone, with three corners or six for four triangles.
 # 4. The motion of every skinned mesh drawn like Link's body, not of the body alone.
 # 5. FSR 4 on Intel graphics through fsr4-vk. 6. No motion for single grass blades.
+# 7. Test switches for the grass on Intel's built-in graphics (EDEN_NX2_ARC_TEST).
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -1108,3 +1109,80 @@ $text = Swap-Text $text @'
 '@
 Save-Source $path $text
 'Ocarina: FSR 4 on Intel graphics through fsr4-vk, its version in the bar, no motion for single grass blades'
+
+# ---- 7. Test switches for the grass on Intel's built-in graphics (EDEN_NX2_ARC_TEST, nothing changes without it)
+$path = 'video_core/arc_test.h'
+$text = @'
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Ocarina of Time's grass changes more from frame to frame on Intel's built-in graphics than on an
+// AMD card, with every upscaler and with none. EDEN_NX2_ARC_TEST holds names separated by commas;
+// each gives the Intel driver what the AMD driver gets in one place, to find the place that matters:
+//   d32       24-bit depth is stored as a float and shader-written depth is rounded, as on AMD
+//   barriers  barriers inside conditional rendering, which Intel's drivers are kept from
+//   nomatrix  the game's network runs in shader emulation, not on 8x16x16 cooperative matrices
+
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdlib>
+#include <string_view>
+
+namespace VideoCommon {
+
+[[nodiscard]] inline bool ArcTest(std::string_view name) {
+    static const std::string_view chosen = [] {
+        const char* const value = std::getenv("EDEN_NX2_ARC_TEST");
+        return value != nullptr ? std::string_view{value} : std::string_view{};
+    }();
+    std::size_t at = 0;
+    while (at < chosen.size()) {
+        const std::size_t end = (std::min)(chosen.find(',', at), chosen.size());
+        if (chosen.substr(at, end - at) == name) {
+            return true;
+        }
+        at = end + 1;
+    }
+    return false;
+}
+
+} // namespace VideoCommon
+'@
+Save-Source $path $text
+
+$path = 'video_core/vulkan_common/vulkan_device.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include "video_core/vulkan_common/vulkan_device.h"
+'@ @'
+#include "video_core/arc_test.h"
+#include "video_core/vulkan_common/vulkan_device.h"
+'@
+$text = Swap-Text $text @'
+    if (driver_id == VK_DRIVER_ID_AMD_PROPRIETARY) {
+        // AMD hardware has no 24-bit depth (GPUOpen AMD-Gfx-Drivers#64). The D24 formats this
+'@ @'
+    if (driver_id == VK_DRIVER_ID_AMD_PROPRIETARY || VideoCommon::ArcTest("d32")) {
+        // AMD hardware has no 24-bit depth (GPUOpen AMD-Gfx-Drivers#64). The D24 formats this
+'@
+$text = Swap-Text $text @'
+    supports_conditional_barriers =
+        !is_intel_windows && driver_id != VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
+'@ @'
+    supports_conditional_barriers =
+        (!is_intel_windows && driver_id != VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) ||
+        VideoCommon::ArcTest("barriers");
+    if (const char* const arc_test = std::getenv("EDEN_NX2_ARC_TEST")) {
+        LOG_WARNING(Render_Vulkan, "EDEN_NX2_ARC_TEST: {}", arc_test);
+    }
+'@
+$text = Swap-Text $text @'
+            usable && has_shape(8, 16) && IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
+'@ @'
+            usable && has_shape(8, 16) && IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT) &&
+            !VideoCommon::ArcTest("nomatrix");
+'@
+Save-Source $path $text
+'Ocarina: test switches for the grass on Intel graphics (EDEN_NX2_ARC_TEST)'
