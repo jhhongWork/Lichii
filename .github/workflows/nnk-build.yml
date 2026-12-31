@@ -30,6 +30,7 @@ name: nnk-build
 # v8 (2026-12-31): test switches for XeSS in Ocarina; save states of v7 belong to v7.
 # Then: XeSS without the sub-pixel offsets and with the other skinned meshes' motion, by default.
 # Then: FlyHigh gives way to optical flow on a GPU too slow for it.
+# Then: v8.011, a game's add-ons on one page and a lighter optical flow.
 # v6m: v6k with official fixes of 28 and 29 December (the last edit step).
 # v6k: v6j with the fixes of the fifth and sixth review rounds (the last edit steps).
 # v6j: v6i with the fixes of the fourth review round and a library window that keeps its place (the three last edit steps).
@@ -96,7 +97,7 @@ jobs:
     fail-fast: false
     matrix:
       include:
-        - variant: v8
+        - variant: v8.011
           later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
           picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
   env:
@@ -11144,7 +11145,7 @@ jobs:
       file=$(cygpath -u "$RUNNER_TEMP")/oot-650base.ps1
       curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$file" \
         "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/oot-650base.ps1"
-      echo "efe676df28748af9f5a220e3e31bd6bd85ae2ef39ea69d85f04dd0ea882ab110  $file" | sha256sum -c -
+      echo "ecd2158d7667d9745ea10ba58b3e9c3dca0f36d89a0bc8cee2e2a9c925c4ea00  $file" | sha256sum -c -
       pwsh -NoProfile -File "$(cygpath -w "$file")" -Root "$GITHUB_WORKSPACE"
       git diff --stat | tail -n 1
 
@@ -11215,6 +11216,7 @@ jobs:
       key: base650-${{ matrix.variant }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
       restore-keys: |
         base650-${{ matrix.variant }}-v1-
+        base650-v8-v1-
         base650-v7-v1-
         base650-v7-xess-v1-
         base650-v6m-v1-

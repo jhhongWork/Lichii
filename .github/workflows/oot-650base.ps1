@@ -10,6 +10,8 @@
 # 9. Test switches for XeSS in Ocarina (xnojitter, xjitterhalf, xmask, xhdr, xskin, xdepth).
 # 10. XeSS in Ocarina without the sub-pixel offsets and with the other skinned meshes' motion (tests: xjitter, xnoskin).
 # 11. FlyHigh gives way to optical flow: at the first miss on an integrated GPU, after four within a minute elsewhere.
+# 12. A game's add-ons page shows updates and DLC first and the mods below; the chips jump to their part.
+# 13. Optical flow searches motion only for frames that get generated frames.
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -2029,3 +2031,234 @@ $text = Swap-Text $text @'
 '@
 Save-Source $path $text
 'FlyHigh: gives way to optical flow at the first miss on an integrated GPU, after four within a minute elsewhere'
+
+# ---- 12. the add-ons page of a game: updates and DLC first, the mods below, both on one page;
+# the two chips and the mod buttons stay in a row above the scrolling part
+$path = 'lichii/spotlight/settings_page.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    void SetAdvancedSections(int category, QList<AdvancedSection> sections,
+                             QStringList removed = {});
+'@ @'
+    void SetAdvancedSections(int category, QList<AdvancedSection> sections,
+                             QStringList removed = {});
+    /// All chip groups of the category stay on the page. Its chips, with `actions` at their
+    /// right, stay in a row above the scrolling part, and a chip goes to the top of its group.
+    void SetChipsJump(int category, QWidget* actions = nullptr);
+'@
+$text = Swap-Text $text @'
+        QString active_chip;
+'@ @'
+        QString active_chip;
+        bool chips_jump = false;
+        QWidget* pinned = nullptr;
+'@
+Save-Source $path $text
+
+$path = 'lichii/spotlight/settings_page.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    auto* chips = new ChipBar;
+    layout->addWidget(chips);
+    auto* columns = new SectionColumns;
+    layout->addWidget(columns);
+    static_cast<QVBoxLayout*>(entry.panel->layout())->addWidget(area);
+    entry.chips = chips;
+    entry.columns = columns;
+'@ @'
+    // A category whose chips jump has them in its fixed row already.
+    if (entry.chips == nullptr) {
+        auto* chips = new ChipBar;
+        layout->addWidget(chips);
+        entry.chips = chips;
+    }
+    auto* columns = new SectionColumns;
+    layout->addWidget(columns);
+    static_cast<QVBoxLayout*>(entry.panel->layout())->addWidget(area);
+    entry.columns = columns;
+'@
+$text = Swap-Text $text @'
+            categories[category].active_chip = chip_label;
+            RefreshCategory(category);
+            scroll->verticalScrollBar()->setValue(0);
+'@ @'
+            auto& chosen = categories[category];
+            chosen.active_chip = chip_label;
+            RefreshCategory(category);
+            int top = 0;
+            if (chosen.chips_jump) {
+                // Every group is on the page: go to the first shown section of this one.
+                for (const auto* each : chosen.section_widgets) {
+                    if (!each->isHidden() && scroll->widget()->isAncestorOf(each) &&
+                        each->property("chipGroup").toString() == chip_label) {
+                        top = std::max(0, each->mapTo(scroll->widget(), QPoint(0, 0)).y() - 12);
+                        break;
+                    }
+                }
+            }
+            scroll->verticalScrollBar()->setValue(top);
+'@
+$text = Swap-Text $text @'
+void SettingsPage::SetAdvancedSections(int category, QList<AdvancedSection> sections,
+'@ @'
+void SettingsPage::SetChipsJump(int category, QWidget* actions) {
+    auto& entry = categories[category];
+    entry.chips_jump = true;
+    if (entry.pinned != nullptr) {
+        return;
+    }
+    // A row between the page's title and its scrolling part: the chips, then the actions.
+    auto* row = new QWidget;
+    row->setProperty("spotlightTransparent", true);
+    auto* layout = new QHBoxLayout(row);
+    layout->setContentsMargins(40, 0, 40, 12);
+    layout->setSpacing(12);
+    auto* chips = new ChipBar;
+    layout->addWidget(chips, 1);
+    if (actions != nullptr) {
+        layout->addWidget(actions, 0, Qt::AlignRight | Qt::AlignVCenter);
+    }
+    main_column->insertWidget(1, row);
+    row->hide();
+    entry.chips = chips;
+    entry.pinned = row;
+}
+
+void SettingsPage::SetAdvancedSections(int category, QList<AdvancedSection> sections,
+'@
+$text = Swap-Text $text @'
+        categories[current_category].panel->hide();
+        const int previous_parent = categories[current_category].parent;
+'@ @'
+        categories[current_category].panel->hide();
+        if (auto* row = categories[current_category].pinned) {
+            row->hide();
+        }
+        const int previous_parent = categories[current_category].parent;
+'@
+$text = Swap-Text $text @'
+            chip->setChecked(chip->text() == active);
+        }
+        if (!filtering) {
+'@ @'
+            chip->setChecked(!entry.chips_jump && chip->text() == active);
+        }
+        if (!filtering && !entry.chips_jump) {
+'@
+$text = Swap-Text $text @'
+        entry.columns->parentWidget()->setVisible(sections);
+'@ @'
+        entry.columns->parentWidget()->setVisible(sections);
+        if (entry.pinned != nullptr) {
+            entry.pinned->setVisible(sections && !filtering && index == current_category);
+        }
+'@
+Save-Source $path $text
+
+$path = 'lichii/configuration/configure_per_game.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    settings_page->SetAdvancedSections(
+        addons, {
+                    {tr("Your own files"),
+                     tr("Cheats included"),
+                     0,
+                     {QStringLiteral("addon_own")},
+                     mods_chip,
+                     mod_actions},
+                    {tr("From the Mod Store"), {}, 0, {QStringLiteral("addon_store")}, mods_chip},
+                    {tr("Game version"), {}, 0, {QStringLiteral("addon_version")}, content_chip},
+'@ @'
+    // Updates and DLC first and the mods below them, on one page. The two chips go to their part
+    // and stay, with the mod buttons, above the scrolling part.
+    settings_page->SetChipsJump(addons, mod_actions);
+    settings_page->SetAdvancedSections(
+        addons, {
+                    {tr("Game version"), {}, 0, {QStringLiteral("addon_version")}, content_chip},
+'@
+$text = Swap-Text $text @'
+                     {QStringLiteral("addon_content")},
+                     content_chip},
+                });
+'@ @'
+                     {QStringLiteral("addon_content")},
+                     content_chip},
+                    {tr("Your own files"),
+                     tr("Cheats included"),
+                     0,
+                     {QStringLiteral("addon_own")},
+                     mods_chip},
+                    {tr("From the Mod Store"), {}, 0, {QStringLiteral("addon_store")}, mods_chip},
+                });
+'@
+Save-Source $path $text
+'Add-ons page: updates and DLC first, mods below, chips and mod buttons in a fixed row'
+
+# ---- 13. optical flow: no motion search for a game frame that gets no generated frame (P4-1),
+# and no second look at "no motion" where the coarse level found none (P4-2)
+$path = 'video_core/renderer_vulkan/present/optical_flow_frame_gen.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+                 VkImageView current_view, u64 frame_count);
+'@ @'
+                 VkImageView current_view, u64 frame_count, bool search);
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/present/optical_flow_frame_gen.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+                                  VkImageView, u64 frame_count) {
+'@ @'
+                                  VkImageView, u64 frame_count, bool search) {
+'@
+$text = Swap-Text $text @'
+    scheduler.Record([this, current_frame, parity](vk::CommandBuffer cmdbuf) {
+        CopyImageToImage(cmdbuf, *m_current_image, *m_history_image, m_extent);
+        CopyImageToImage(cmdbuf, current_frame, *m_current_image, m_extent);
+        RecordFlow(cmdbuf, parity, true);
+    });
+
+    m_flow_valid = true;
+'@ @'
+    // The copies and the luma pyramid are made for every frame, so the next pair is whole. The
+    // motion search, the costly part, reads only the two pyramids and the motion of this call:
+    // it runs only for a frame that gets generated frames.
+    scheduler.Record([this, current_frame, parity, search](vk::CommandBuffer cmdbuf) {
+        CopyImageToImage(cmdbuf, *m_current_image, *m_history_image, m_extent);
+        CopyImageToImage(cmdbuf, current_frame, *m_current_image, m_extent);
+        RecordFlow(cmdbuf, parity, search);
+    });
+
+    m_flow_valid = search;
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/present/frame_gen.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+        optical_flow_chain->Process(device, scheduler, *frame->image, *frame->storage_view, count);
+'@ @'
+        optical_flow_chain->Process(device, scheduler, *frame->image, *frame->storage_view, count,
+                                    generated);
+'@
+Save-Source $path $text
+
+$path = 'video_core/host_shaders/frame_gen_flow_search.comp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+        for (int n = 0; n < 6; ++n) {
+            ivec2 predictor = ivec2(0);
+            if (n < 5) {
+'@ @'
+        for (int n = 0; n < 6; ++n) {
+            ivec2 predictor = ivec2(0);
+            // The last candidate is "no motion". Where the coarse level found none, the first
+            // candidate was the same and an equal cost never wins.
+            if (n == 5 && own == ivec2(0)) {
+                break;
+            }
+            if (n < 5) {
+'@
+Save-Source $path $text
+'Optical flow: the motion search runs only for frames that get generated frames'
