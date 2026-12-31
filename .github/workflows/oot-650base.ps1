@@ -7,6 +7,7 @@
 # 5. FSR 4 on Intel graphics through fsr4-vk. 6. No motion for single grass blades.
 # 7. Test switches for the grass on Intel's built-in graphics (EDEN_NX2_ARC_TEST).
 # 8. More of those switches (width32, demote, shuffle) and a frame dump of frames in a row.
+# 9. Test switches for XeSS in Ocarina (xnojitter, xjitterhalf, xmask, xhdr, xskin, xdepth).
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -1295,3 +1296,479 @@ $text = Swap-Text $text @'
         break;
 '@
 Save-Source $path $text
+
+# ---- 9. Test switches for Intel XeSS in Ocarina of Time (EDEN_NX2_ARC_TEST, nothing changes without it). With XeSS the lit
+#      hat, sword and bunny hood flicker by day and the hood's ears leave trails; FSR 4 on AMD's driver shows neither.
+#   xnojitter    the scene is drawn without the sub-pixel offsets and XeSS is told none, as FSR 4 has it since section 1
+#   xjitterhalf  the offsets reach half as far, about the middle of their range (XeSS is told the offsets that were drawn)
+#   xmask        XeSS takes the mask of glows and particles that FSR takes as its reactive mask (responsive pixel mask)
+#   xhdr         XeSS is not told that the colour is tonemapped, and applies its own tonemapping
+#   xskin        the skinned meshes of other vertex layouts than Link's get their own motion too (only the ones with
+#                Link's 48-byte layout have it); the replay's depth comparison leaves out what does not fit
+#   xdepth       that depth comparison is sixteen times as wide (256 steps of a float, not 16)
+# xskin and xdepth are in the motion that FSR takes too: they act with every upscaler when the variable names them.
+$path = 'video_core/renderer_vulkan/vk_xess_upscaler.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+        std::array<f32, 2> jitter; ///< Offset the scene was drawn with, in render pixels.
+        bool reset;
+    };
+'@ @'
+        std::array<f32, 2> jitter; ///< Offset the scene was drawn with, in render pixels.
+        bool reset;
+        /// For tests (EDEN_NX2_ARC_TEST=xmask): the mask FSR takes as its reactive mask, or none.
+        Image mask{};
+    };
+'@
+$text = Swap-Text $text @'
+    [[nodiscard]] bool Fits(VkExtent2D render_size, VkExtent2D upscale_size) const noexcept;
+'@ @'
+    [[nodiscard]] bool Fits(VkExtent2D render_size, VkExtent2D upscale_size) const noexcept;
+    /// For tests (xmask): a mask without marks, for the frames that have none of their own.
+    [[nodiscard]] Image EmptyMask(VkExtent2D mask_size);
+'@
+$text = Swap-Text $text @'
+    vk::ImageView output_view;
+    std::atomic_bool failed{};
+'@ @'
+    vk::ImageView output_view;
+    vk::Image empty_mask; ///< For tests (xmask), as large as the scene.
+    vk::ImageView empty_mask_view;
+    VkExtent2D empty_mask_size{};
+    std::atomic_bool failed{};
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_xess_upscaler.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include "video_core/renderer_vulkan/vk_xess_upscaler.h"
+'@ @'
+#include "video_core/arc_test.h"
+#include "video_core/renderer_vulkan/vk_xess_upscaler.h"
+'@
+$text = Swap-Text $text @'
+constexpr u32 XESS_FLAGS = XESS_INIT_FLAG_LDR_INPUT_COLOR;
+'@ @'
+constexpr u32 XESS_FLAGS = XESS_INIT_FLAG_LDR_INPUT_COLOR;
+constexpr VkFormat XESS_MASK_FORMAT = VK_FORMAT_R16_SFLOAT;
+
+/// For tests (EDEN_NX2_ARC_TEST): "xmask" gives XeSS the mask of glows and particles that FSR takes
+/// as its reactive mask, "xhdr" leaves the colour's range to XeSS's own tonemapping.
+u32 XessFlags() {
+    static const u32 test_flags = [] {
+        u32 chosen_flags = XESS_FLAGS;
+        if (VideoCommon::ArcTest("xmask")) {
+            chosen_flags |= static_cast<u32>(XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK);
+        }
+        if (VideoCommon::ArcTest("xhdr")) {
+            chosen_flags &= ~static_cast<u32>(XESS_INIT_FLAG_LDR_INPUT_COLOR);
+        }
+        if (chosen_flags != XESS_FLAGS) {
+            LOG_INFO(Render_Vulkan, "XeSS: test flags {:#x} in place of {:#x}", chosen_flags,
+                     XESS_FLAGS);
+        }
+        return chosen_flags;
+    }();
+    return test_flags;
+}
+'@
+$text = Swap-Text $text @'
+        return choice == "center" || choice == "off" ? 0.0f : 0.5f;
+'@ @'
+        // For tests (EDEN_NX2_ARC_TEST=xnojitter): no offsets are drawn, so nothing is taken off.
+        const bool unshifted =
+            choice == "center" || choice == "off" || VideoCommon::ArcTest("xnojitter");
+        return unshifted ? 0.0f : 0.5f;
+'@
+$text = Swap-Text $text @'
+    params.initFlags = XESS_FLAGS;
+'@ @'
+    params.initFlags = XessFlags();
+'@
+$text = Swap-Text $text @'
+bool XessUpscaler::Upscale(const Inputs& inputs) {
+    if (failed.load()) {
+'@ @'
+/// For tests (EDEN_NX2_ARC_TEST=xmask): a mask without marks for the frames that have none of
+/// their own, as large as the scene.
+XessUpscaler::Image XessUpscaler::EmptyMask(VkExtent2D mask_size) {
+    if (!empty_mask || empty_mask_size.width != mask_size.width ||
+        empty_mask_size.height != mask_size.height) {
+        if (empty_mask) {
+            scheduler.Finish(); // the old one may still be in use
+        }
+        empty_mask_view = {};
+        empty_mask = memory_allocator.CreateImage(VkImageCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = XESS_MASK_FORMAT,
+            .extent = {mask_size.width, mask_size.height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        });
+        empty_mask_view = device.GetLogical().CreateImageView(VkImageViewCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .image = *empty_mask,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = XESS_MASK_FORMAT,
+            .components{},
+            .subresourceRange = XESS_OUTPUT_RANGE,
+        });
+        empty_mask_size = mask_size;
+        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.Record([image = *empty_mask](vk::CommandBuffer cmdbuf) {
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                   XessBarrier(image, XESS_OUTPUT_RANGE, 0,
+                                               VK_ACCESS_TRANSFER_WRITE_BIT,
+                                               VK_IMAGE_LAYOUT_UNDEFINED,
+                                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
+            const VkClearColorValue no_marks{};
+            cmdbuf.ClearColorImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, no_marks,
+                                   XESS_OUTPUT_RANGE);
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                   XessBarrier(image, XESS_OUTPUT_RANGE,
+                                               VK_ACCESS_TRANSFER_WRITE_BIT,
+                                               VK_ACCESS_SHADER_READ_BIT,
+                                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                               VK_IMAGE_LAYOUT_GENERAL));
+        });
+    }
+    return Image{*empty_mask, *empty_mask_view, XESS_MASK_FORMAT, XESS_OUTPUT_RANGE,
+                 empty_mask_size};
+}
+
+bool XessUpscaler::Upscale(const Inputs& inputs) {
+    if (failed.load()) {
+'@
+$text = Swap-Text $text @'
+                       inputs.upscale_size};
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([this, inputs, output, started](vk::CommandBuffer cmdbuf) {
+'@ @'
+                       inputs.upscale_size};
+    // For tests (EDEN_NX2_ARC_TEST=xmask): the frame's mask, or the empty one where it has none.
+    Image masking{};
+    if ((XessFlags() & static_cast<u32>(XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK)) != 0) {
+        masking = inputs.mask.image != VK_NULL_HANDLE ? inputs.mask : EmptyMask(inputs.render_size);
+    }
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([this, inputs, output, started, masking](vk::CommandBuffer cmdbuf) {
+'@
+$text = Swap-Text $text @'
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, {}, {}, to_read);
+
+        xess_vk_execute_params_t params{};
+'@ @'
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, {}, {}, to_read);
+        const bool masked = masking.image != VK_NULL_HANDLE;
+        if (masked) {
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                   XessBarrier(masking.image, masking.range, WRITES,
+                                               VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+        }
+
+        xess_vk_execute_params_t params{};
+'@
+$text = Swap-Text $text @'
+        params.outputTexture = XessImage(output);
+'@ @'
+        params.outputTexture = XessImage(output);
+        if (masked) {
+            params.responsivePixelMaskTexture = XessImage(masking);
+        }
+'@
+$text = Swap-Text $text @'
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, {}, {}, back);
+'@ @'
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, {}, {}, back);
+        if (masked) {
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                                   XessBarrier(masking.image, masking.range,
+                                               VK_ACCESS_SHADER_READ_BIT, 0,
+                                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                               VK_IMAGE_LAYOUT_GENERAL));
+        }
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_ocarina_camera_motion.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include "video_core/renderer_vulkan/vk_ocarina_camera_motion.h"
+'@ @'
+#include "video_core/arc_test.h"
+#include "video_core/renderer_vulkan/vk_ocarina_camera_motion.h"
+'@
+$text = Swap-Text $text @'
+        constexpr u32 depth_tolerance = 16;
+        cmd.PushConstants(*shared.layout, VK_SHADER_STAGE_FRAGMENT_BIT, depth_tolerance);
+'@ @'
+        // For tests (EDEN_NX2_ARC_TEST=xdepth): sixteen times as wide.
+        static const u32 depth_tolerance = VideoCommon::ArcTest("xdepth") ? 256U : 16U;
+        cmd.PushConstants(*shared.layout, VK_SHADER_STAGE_FRAGMENT_BIT, depth_tolerance);
+'@
+$text = Swap-Text $text @'
+            .jitter = jitter,
+            .reset = xess_reset,
+        });
+'@ @'
+            .jitter = jitter,
+            .reset = xess_reset,
+            // For tests (EDEN_NX2_ARC_TEST=xmask): the mask FSR takes. XeSS leaves it otherwise.
+            .mask = bias_image ? XessUpscaler::Image{bias_image, bias_view, BIAS_FORMAT,
+                                                     COLOR_RANGE, extent}
+                               : XessUpscaler::Image{},
+        });
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_rasterizer.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+        std::array<f32, 280 * 12> bones{};
+
+        /// Another pass over the same mesh in the same frame (depth, shadow, colour).
+'@ @'
+        std::array<f32, 280 * 12> bones{};
+        /// For tests (EDEN_NX2_ARC_TEST=xskin): a vertex layout other than Link's. Where its
+        /// weights (two inputs) and its joints (two inputs) lie in a vertex: the first byte, the
+        /// number of parts and the bytes of a part. No parts in the joints: Link's own layout.
+        struct SkinInput {
+            u32 offset{};
+            u32 parts{};
+            u32 bytes{};
+        };
+        u32 skin_stride{48};
+        std::array<SkinInput, 4> skin{};
+
+        /// Another pass over the same mesh in the same frame (depth, shadow, colour).
+'@
+Save-Source $path $text
+
+$path = 'video_core/renderer_vulkan/vk_rasterizer.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
+'@ @'
+#include "video_core/arc_test.h"
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
+'@
+$text = Swap-Text $text @'
+    return draw.topology == Maxwell::PrimitiveTopology::Triangles &&
+           draw.index_buffer.count >= 36 && draw.index_buffer.count <= 60000 &&
+           draw.index_buffer.count % 3 == 0 && draw.index_buffer.FormatSizeInBytes() == 2 &&
+           stream.IsEnabled() && stream.stride == 48 && regs.zeta_enable != 0 && width >= 640 &&
+           width * 3 >= height * 4;
+'@ @'
+    // For tests (EDEN_NX2_ARC_TEST=xskin): the vertices of other sizes too.
+    static const bool other_skins = VideoCommon::ArcTest("xskin");
+    const u32 vertex_bytes = static_cast<u32>(stream.stride);
+    return draw.topology == Maxwell::PrimitiveTopology::Triangles &&
+           draw.index_buffer.count >= 36 && draw.index_buffer.count <= 60000 &&
+           draw.index_buffer.count % 3 == 0 && draw.index_buffer.FormatSizeInBytes() == 2 &&
+           stream.IsEnabled() &&
+           (vertex_bytes == 48 || (other_skins && vertex_bytes >= 24 && vertex_bytes <= 56)) &&
+           regs.zeta_enable != 0 && width >= 640 && width * 3 >= height * 4;
+'@
+$text = Swap-Text $text @'
+    if (!attribute(0, VK_FORMAT_R32G32B32_SFLOAT, 0) ||
+        !attribute(4, VK_FORMAT_R8G8B8A8_UNORM, 40) || !attribute(5, VK_FORMAT_R8G8B8A8_UNORM, 44) ||
+        !attribute(6, VK_FORMAT_R16G16B16A16_UINT, 12) || !attribute(7, VK_FORMAT_R16G16B16A16_UINT, 20)) {
+        return std::nullopt;
+    }
+
+    OcarinaActorPose pose{
+        .channel = gpu_memory,
+        .vertex = stream.Address(),
+        .indices = draw.index_buffer.IndexStart(),
+        .base_vertex = static_cast<s32>(draw.base_index),
+        .index_count = draw.index_buffer.count,
+    };
+'@ @'
+    const u32 vertex_bytes = static_cast<u32>(stream.stride);
+    const bool links_layout =
+        vertex_bytes == 48 && attribute(0, VK_FORMAT_R32G32B32_SFLOAT, 0) &&
+        attribute(4, VK_FORMAT_R8G8B8A8_UNORM, 40) && attribute(5, VK_FORMAT_R8G8B8A8_UNORM, 44) &&
+        attribute(6, VK_FORMAT_R16G16B16A16_UINT, 12) && attribute(7, VK_FORMAT_R16G16B16A16_UINT, 20);
+    // For tests (EDEN_NX2_ARC_TEST=xskin): the skinned meshes of other vertex layouts are taken
+    // too. Where their weights (inputs 4 and 5, bytes) and their joints (inputs 6 and 7, bytes
+    // or words) lie is noted here, and ReadOcarinaActor brings them into Link's layout.
+    static const bool other_skins = VideoCommon::ArcTest("xskin");
+    std::array<OcarinaActorPose::SkinInput, 4> skin_inputs{};
+    if (!links_layout) {
+        if (!other_skins || !attribute(0, VK_FORMAT_R32G32B32_SFLOAT, 0)) {
+            return std::nullopt;
+        }
+        for (u32 skin_slot = 0; skin_slot < 4; ++skin_slot) {
+            const auto& skin_attrib = regs.vertex_attrib_format[4 + skin_slot];
+            if (skin_attrib.constant != 0) {
+                continue; // the layout has no such input
+            }
+            const VkFormat skin_format =
+                MaxwellToVK::VertexFormat(device, skin_attrib.type, skin_attrib.size);
+            const bool words = skin_format == VK_FORMAT_R16_UINT ||
+                               skin_format == VK_FORMAT_R16G16_UINT ||
+                               skin_format == VK_FORMAT_R16G16B16A16_UINT;
+            u32 parts = 0;
+            if (skin_slot < 2) {
+                parts = skin_format == VK_FORMAT_R8_UNORM         ? 1U
+                        : skin_format == VK_FORMAT_R8G8_UNORM     ? 2U
+                        : skin_format == VK_FORMAT_R8G8B8A8_UNORM ? 4U
+                                                                  : 0U;
+            } else if (skin_format == VK_FORMAT_R8_UINT || skin_format == VK_FORMAT_R16_UINT) {
+                parts = 1;
+            } else if (skin_format == VK_FORMAT_R8G8_UINT ||
+                       skin_format == VK_FORMAT_R16G16_UINT) {
+                parts = 2;
+            } else if (skin_format == VK_FORMAT_R8G8B8A8_UINT ||
+                       skin_format == VK_FORMAT_R16G16B16A16_UINT) {
+                parts = 4;
+            }
+            const u32 part_bytes = words ? 2U : 1U;
+            const u32 skin_offset = static_cast<u32>(skin_attrib.offset);
+            if (parts == 0 || skin_attrib.buffer != 0 ||
+                skin_offset + parts * part_bytes > vertex_bytes) {
+                return std::nullopt;
+            }
+            skin_inputs[skin_slot] = {skin_offset, parts, part_bytes};
+        }
+        // Each joint has its weight, or one joint alone carries the vertex.
+        const bool paired = skin_inputs[0].parts == skin_inputs[2].parts &&
+                            skin_inputs[1].parts == skin_inputs[3].parts;
+        const bool one_joint = skin_inputs[0].parts == 0 && skin_inputs[1].parts == 0 &&
+                               skin_inputs[2].parts == 1 && skin_inputs[3].parts == 0;
+        if (skin_inputs[2].parts == 0 || (!paired && !one_joint)) {
+            return std::nullopt;
+        }
+    }
+
+    OcarinaActorPose pose{
+        .channel = gpu_memory,
+        .vertex = stream.Address(),
+        .indices = draw.index_buffer.IndexStart(),
+        .base_vertex = static_cast<s32>(draw.base_index),
+        .index_count = draw.index_buffer.count,
+    };
+    pose.skin_stride = vertex_bytes;
+    pose.skin = skin_inputs;
+'@
+$text = Swap-Text $text @'
+        if (stage != 0 || storage || (index != 4 && index != 6) ||
+'@ @'
+        if (stage != 0 || storage ||
+            (index != 4 && index != 6 && !(other_skins && index == 7)) ||
+'@
+$text = Swap-Text $text @'
+            device_memory.ReadBlockUnsafe(binding.device_addr, pose.bones.data(), sizeof(pose.bones));
+            bones_found = true;
+        }
+    });
+'@ @'
+            device_memory.ReadBlockUnsafe(binding.device_addr, pose.bones.data(), sizeof(pose.bones));
+            bones_found = true;
+        }
+        // For tests (xskin): some programs keep the bones one bank further (the survey in the log).
+        if (index == 7 && size == 13568 && !bones_found) {
+            device_memory.ReadBlockUnsafe(binding.device_addr, pose.bones.data(), sizeof(pose.bones));
+            bones_found = true;
+        }
+    });
+'@
+$text = Swap-Text $text @'
+    constexpr size_t stride = 48;
+    std::vector<u16> indices(now.index_count);
+'@ @'
+    // 48 bytes, but for the tests of other vertex layouts (EDEN_NX2_ARC_TEST=xskin).
+    const size_t stride = now.skin_stride;
+    if (before.skin_stride != now.skin_stride) {
+        return false;
+    }
+    std::vector<u16> indices(now.index_count);
+'@
+$text = Swap-Text $text @'
+    for (u16& index : indices) {
+        index -= minimum;
+    }
+
+    mesh = {std::move(vertices), std::move(indices), now.origin, before.origin, now.bones, before.bones};
+'@ @'
+    for (u16& index : indices) {
+        index -= minimum;
+    }
+    if (now.skin[2].parts != 0) {
+        // For tests (EDEN_NX2_ARC_TEST=xskin): another layout, brought into the 48 bytes of
+        // Link's for the replay: the place at 0, the joints at 12 and 20 (words), the weights
+        // at 40 and 44 (bytes).
+        std::vector<u8> relaid(size_t{vertex_count} * 48);
+        for (size_t vertex_at = 0; vertex_at < vertex_count; ++vertex_at) {
+            const u8* const skin_from = vertices.data() + vertex_at * stride;
+            u8* const skin_to = relaid.data() + vertex_at * 48;
+            for (size_t place_byte = 0; place_byte < 12; ++place_byte) {
+                skin_to[place_byte] = skin_from[place_byte];
+            }
+            for (size_t skin_half = 0; skin_half < 2; ++skin_half) {
+                const auto& weights_in = now.skin[skin_half];
+                const auto& joints_in = now.skin[2 + skin_half];
+                for (size_t joint_at = 0; joint_at < joints_in.parts; ++joint_at) {
+                    const u8* const joint_from =
+                        skin_from + joints_in.offset + joint_at * joints_in.bytes;
+                    u8* const joint_to = skin_to + 12 + skin_half * 8 + joint_at * 2;
+                    joint_to[0] = joint_from[0];
+                    joint_to[1] = joints_in.bytes == 2 ? joint_from[1] : u8{0};
+                }
+                for (size_t weight_at = 0; weight_at < weights_in.parts; ++weight_at) {
+                    skin_to[40 + skin_half * 4 + weight_at] =
+                        skin_from[weights_in.offset + weight_at];
+                }
+            }
+            if (now.skin[0].parts == 0) {
+                skin_to[40] = 255; // one joint carries the whole vertex
+            }
+        }
+        vertices = std::move(relaid);
+    }
+
+    mesh = {std::move(vertices), std::move(indices), now.origin, before.origin, now.bones, before.bones};
+'@
+$text = Swap-Text $text @'
+                const bool steady = choice.empty() && oot_live_dlss && oot_live_dlss->UsesFsr4();
+                if (choice != "off" && !steady) {
+                    want = VideoCommon::OcarinaJitter(index, truncated_edges);
+                }
+'@ @'
+                // For tests (EDEN_NX2_ARC_TEST): "xnojitter" leaves the offsets out with every
+                // upscaler, "xjitterhalf" lets them reach half as far about their middle.
+                static const bool test_steady = VideoCommon::ArcTest("xnojitter");
+                static const bool test_half = VideoCommon::ArcTest("xjitterhalf");
+                const bool steady =
+                    test_steady || (choice.empty() && oot_live_dlss && oot_live_dlss->UsesFsr4());
+                if (choice != "off" && !steady) {
+                    want = VideoCommon::OcarinaJitter(index, truncated_edges);
+                    if (test_half) {
+                        const f32 middle = truncated_edges ? 0.5f : 0.0f;
+                        want[0] = middle + (want[0] - middle) * 0.5f;
+                        want[1] = middle + (want[1] - middle) * 0.5f;
+                    }
+                }
+'@
+Save-Source $path $text
+'Ocarina: test switches for XeSS (EDEN_NX2_ARC_TEST: xnojitter, xjitterhalf, xmask, xhdr, xskin, xdepth)'
