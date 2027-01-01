@@ -12,6 +12,7 @@
 # 11. FlyHigh gives way to optical flow: at the first miss on an integrated GPU, after four within a minute elsewhere.
 # 12. A game's add-ons page shows updates and DLC first and the mods below; the chips jump to their part.
 # 13. Optical flow searches motion only for frames that get generated frames.
+# 14. One copy of the program at a time from one folder, of whichever version.
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -2262,3 +2263,92 @@ $text = Swap-Text $text @'
 '@
 Save-Source $path $text
 'Optical flow: the motion search runs only for frames that get generated frames'
+
+# ---- 14. one copy of the program at a time from one folder, of whichever version
+$path = 'lichii/main.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+int main(int argc, char* argv[]) {
+'@ @'
+#ifdef _WIN32
+#include <tlhelp32.h>
+
+namespace {
+/// The file name of another copy of this program, of this or another version, that runs from
+/// the folder of this one, or nothing. Versions kept side by side share one user folder.
+std::wstring OtherCopyRunning() {
+    const auto lower = [](std::wstring name) {
+        CharLowerBuffW(name.data(), static_cast<DWORD>(name.size()));
+        return name;
+    };
+    std::wstring own(32768, L'\0');
+    own.resize(GetModuleFileNameW(nullptr, own.data(), static_cast<DWORD>(own.size())));
+    own = lower(own);
+    const std::wstring folder = own.substr(0, own.find_last_of(L'\\') + 1);
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    std::wstring found;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(snapshot, &entry); more != FALSE && found.empty();
+         more = Process32NextW(snapshot, &entry)) {
+        if (entry.th32ProcessID == GetCurrentProcessId()) {
+            continue;
+        }
+        const HANDLE process =
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+        if (process == nullptr) {
+            continue;
+        }
+        std::wstring image(32768, L'\0');
+        DWORD length = static_cast<DWORD>(image.size());
+        if (QueryFullProcessImageNameW(process, 0, image.data(), &length) != FALSE) {
+            image.resize(length);
+            image = lower(image);
+            const std::wstring file = image.substr(image.find_last_of(L'\\') + 1);
+            // In this folder itself, and not one of the helpers that come with the program.
+            if (image.size() == folder.size() + file.size() && image.starts_with(folder) &&
+                file != L"eden-cli.exe" && file != L"lichii-updater.exe" &&
+                !file.starts_with(L"vc_redist")) {
+                found = file;
+            }
+        }
+        CloseHandle(process);
+    }
+    CloseHandle(snapshot);
+    return found;
+}
+} // namespace
+#endif
+
+int main(int argc, char* argv[]) {
+'@
+$text = Swap-Text $text @'
+    if (StartupChecks(argv[0], &has_broken_vulkan,
+'@ @'
+#ifdef _WIN32
+    // One copy at a time. A copy that is just closing gets a few seconds to finish first.
+    if (!is_child) {
+        std::wstring other = OtherCopyRunning();
+        for (int tries = 0; !other.empty() && tries < 24; ++tries) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            other = OtherCopyRunning();
+        }
+        if (!other.empty()) {
+            // "Already running (file). Close that window, then start it again."
+            const std::wstring notice =
+                L"\uC774\uBBF8 \uC2E4\uD589 \uC911\uC785\uB2C8\uB2E4 (" + other +
+                L").\n\uADF8 \uCC3D\uC744 \uB2EB\uC740 \uB4A4 \uB2E4\uC2DC \uCF1C \uC8FC\uC138\uC694.";
+            MessageBoxW(nullptr, notice.c_str(), L"Lichii is running",
+                        MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+            return 0;
+        }
+    }
+#endif
+
+    if (StartupChecks(argv[0], &has_broken_vulkan,
+'@
+Save-Source $path $text
+'One copy at a time: a second start from the same folder says so and ends'
