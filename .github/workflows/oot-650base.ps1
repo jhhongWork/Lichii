@@ -14,6 +14,7 @@
 # 13. Optical flow searches motion only for frames that get generated frames.
 # 14. One copy of the program at a time from one folder, of whichever version.
 # 15. The library: a file can be marked as a Switch 2 game; folders on exFAT and FAT are listed again at every start.
+# 16. The lobby: a right-click on the selected game's name copies the whole name.
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -2598,5 +2599,71 @@ $text = Swap-Text $text @'
                                      return Scan::InDirectory(key, changed);
                                  })) ||
                                 list_again;
+'@
+Save-Source $path $text
+
+# ---- 16. the lobby: a right-click on the selected game's name copies the whole name
+$path = 'lichii/spotlight/hero.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include <algorithm>
+
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QMouseEvent>
+'@ @'
+#include <algorithm>
+#include <string>
+
+#include <QClipboard>
+#include <QGuiApplication>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLocale>
+#include <QMenu>
+#include <QMouseEvent>
+'@
+$text = Swap-Text $text @'
+#include "lichii/spotlight/widgets.h"
+
+namespace Spotlight {
+
+namespace {
+'@ @'
+#include "lichii/spotlight/widgets.h"
+#include "qt_common/config/uisettings.h"
+
+namespace Spotlight {
+
+namespace {
+
+/// This build's own texts: the translations do not have them.
+QString OwnText(const char* english, const char16_t* korean) {
+    const std::string& language = UISettings::values.language.GetValue();
+    // Without a choice in the settings, the translations follow the system too.
+    const bool is_korean = language.empty() ? QLocale().language() == QLocale::Korean
+                                            : language.starts_with("ko");
+    return is_korean ? QString::fromUtf16(korean) : QString::fromLatin1(english);
+}
+'@
+$text = Swap-Text $text @'
+    title->setTextFormat(Qt::PlainText);
+    column->addWidget(title);
+'@ @'
+    title->setTextFormat(Qt::PlainText);
+    // A right-click on the name copies the whole name, also when the label cuts it short.
+    title->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(title, &QWidget::customContextMenuRequested, this, [this](const QPoint& at) {
+        if (!has_game || title_text.isEmpty()) {
+            return;
+        }
+        QMenu copy_menu(this);
+        QAction* copy_name =
+            copy_menu.addAction(OwnText("Copy name", u"\uC774\uB984 \uBCF5\uC0AC"));
+        connect(copy_name, &QAction::triggered, this,
+                [this] { QGuiApplication::clipboard()->setText(title_text); });
+        copy_menu.exec(title->mapToGlobal(at));
+    });
+    column->addWidget(title);
 '@
 Save-Source $path $text
