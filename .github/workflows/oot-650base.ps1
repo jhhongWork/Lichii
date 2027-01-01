@@ -2306,13 +2306,14 @@ std::wstring OtherCopyRunning() {
         DWORD length = static_cast<DWORD>(image.size());
         if (QueryFullProcessImageNameW(process, 0, image.data(), &length) != FALSE) {
             image.resize(length);
+            const std::wstring as_written = image.substr(image.find_last_of(L'\\') + 1);
             image = lower(image);
             const std::wstring file = image.substr(image.find_last_of(L'\\') + 1);
             // In this folder itself, and not one of the helpers that come with the program.
             if (image.size() == folder.size() + file.size() && image.starts_with(folder) &&
                 file != L"eden-cli.exe" && file != L"lichii-updater.exe" &&
                 !file.starts_with(L"vc_redist")) {
-                found = file;
+                found = as_written.substr(0, as_written.find_last_of(L'.'));
             }
         }
         CloseHandle(process);
@@ -2337,12 +2338,19 @@ $text = Swap-Text $text @'
             other = OtherCopyRunning();
         }
         if (!other.empty()) {
-            // "Already running (file). Close that window, then start it again."
-            const std::wstring notice =
-                L"\uC774\uBBF8 \uC2E4\uD589 \uC911\uC785\uB2C8\uB2E4 (" + other +
-                L").\n\uADF8 \uCC3D\uC744 \uB2EB\uC740 \uB4A4 \uB2E4\uC2DC \uCF1C \uC8FC\uC138\uC694.";
-            MessageBoxW(nullptr, notice.c_str(), L"Lichii is running",
-                        MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+            // The program's own card, as for its other notices at the start:
+            // "Already running" / "A window of (name) is open. Close it, then start again."
+            QApplication::setStyle(QStringLiteral("windowsvista"));
+            QApplication notice_app(argc, argv);
+            OverrideWindowsFont();
+            Spotlight::LoadFonts();
+            Spotlight::StartupPrompt::Notify(
+                nullptr, Spotlight::StartupPrompt::Tone::Info,
+                QString::fromStdWString(L"\uC774\uBBF8 \uC2E4\uD589 \uC911\uC785\uB2C8\uB2E4"),
+                QString::fromStdWString(
+                    other + L" \uCC3D\uC774 \uC5F4\uB824 \uC788\uC2B5\uB2C8\uB2E4.\n"
+                            L"\uADF8 \uCC3D\uC744 \uB2EB\uC740 \uB4A4 \uB2E4\uC2DC \uCF1C "
+                            L"\uC8FC\uC138\uC694."));
             return 0;
         }
     }
@@ -2351,4 +2359,4 @@ $text = Swap-Text $text @'
     if (StartupChecks(argv[0], &has_broken_vulkan,
 '@
 Save-Source $path $text
-'One copy at a time: a second start from the same folder says so and ends'
+'One copy at a time: a second start from the same folder says so on a card and ends'
