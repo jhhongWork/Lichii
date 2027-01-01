@@ -13,6 +13,7 @@
 # 12. A game's add-ons page shows updates and DLC first and the mods below; the chips jump to their part.
 # 13. Optical flow searches motion only for frames that get generated frames.
 # 14. One copy of the program at a time from one folder, of whichever version.
+# 15. The library: a file can be marked as a Switch 2 game; folders on exFAT and FAT are listed again at every start.
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -2360,3 +2361,242 @@ $text = Swap-Text $text @'
 '@
 Save-Source $path $text
 'One copy at a time: a second start from the same folder says so on a card and ends'
+
+# ---- 15. the library: a file can be marked as a Switch 2 game (badge and tab only), and the
+# folders of a volume that keeps a folder's time (exFAT, FAT) are listed again at a full scan
+$path = 'qt_common/config/uisettings.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    QStringList hidden_games;
+'@ @'
+    QStringList hidden_games;
+    // Files, with forward slashes, that the library shows as Switch 2 games on the user's word.
+    QStringList switch2_marked_games;
+'@
+Save-Source $path $text
+
+$path = 'qt_common/config/qt_config.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+            UISettings::values.hidden_games.append(file);
+        }
+    }
+    EndArray();
+'@ @'
+            UISettings::values.hidden_games.append(file);
+        }
+    }
+    EndArray();
+
+    const int switch2_size = BeginArray("switch2_marked_games");
+    for (int i = 0; i < switch2_size; i++) {
+        SetArrayIndex(i);
+        const auto file = QString::fromStdString(ReadStringSetting(std::string("path")));
+        if (!file.isEmpty()) {
+            UISettings::values.switch2_marked_games.append(file);
+        }
+    }
+    EndArray();
+'@
+$text = Swap-Text $text @'
+    EndArray(); // hidden_games
+'@ @'
+    EndArray(); // hidden_games
+
+    BeginArray(std::string("switch2_marked_games"));
+    for (int i = 0; i < UISettings::values.switch2_marked_games.size(); i++) {
+        SetArrayIndex(i);
+        WriteStringSetting(std::string("path"),
+                           UISettings::values.switch2_marked_games[i].toStdString());
+    }
+    EndArray(); // switch2_marked_games
+'@
+Save-Source $path $text
+
+$path = 'lichii/main_window.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+        QStringList old_hidden_games = std::move(UISettings::values.hidden_games);
+'@ @'
+        QStringList old_hidden_games = std::move(UISettings::values.hidden_games);
+        QStringList old_switch2_games = std::move(UISettings::values.switch2_marked_games);
+'@
+$text = Swap-Text $text @'
+        UISettings::values.hidden_games = std::move(old_hidden_games);
+'@ @'
+        UISettings::values.hidden_games = std::move(old_hidden_games);
+        UISettings::values.switch2_marked_games = std::move(old_switch2_games);
+'@
+$text = Swap-Text $text @'
+    UISettings::values.hidden_games.clear();
+'@ @'
+    UISettings::values.hidden_games.clear();
+    UISettings::values.switch2_marked_games.clear();
+'@
+Save-Source $path $text
+
+$path = 'qt_common/game_list/model.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    void UpdatePlayTime(u64 program_id);
+'@ @'
+    void UpdatePlayTime(u64 program_id);
+    /// Whether the user marked this file as a Switch 2 game: the badge and the tab, nothing else.
+    static bool IsMarkedSwitch2(const QString& game_path);
+    /// Whether the library shows this file as a Switch 2 game, by its contents or by the mark.
+    bool ShowsAsSwitch2(const QString& game_path) const;
+    /// Sets the mark, or takes it away, in every row of that game (favorites included).
+    void SetMarkedSwitch2(const QString& game_path, bool marked);
+'@
+Save-Source $path $text
+
+$path = 'qt_common/game_list/model.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+void GameListModel::AddEntry(const QList<QStandardItem*>& entry_items, GameListDir* parent) {
+    if (m_flat) {
+'@ @'
+void GameListModel::AddEntry(const QList<QStandardItem*>& entry_items, GameListDir* parent) {
+    // The user's word that this file is a Switch 2 game (SetMarkedSwitch2).
+    if (QStandardItem* name_item = entry_items[COLUMN_NAME];
+        IsMarkedSwitch2(name_item->data(GameListItemPath::FullPathRole).toString())) {
+        name_item->setData(true, GameListItemPath::Switch2Role);
+    }
+    if (m_flat) {
+'@
+$text = Swap-Text $text @'
+void GameListModel::UpdatePlayTime(u64 program_id) {
+'@ @'
+namespace {
+/// A game's file the way the settings file keeps it.
+QString Switch2MarkKey(QString path) {
+    path.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    path.replace(QStringLiteral("//"), QStringLiteral("/"));
+    return path;
+}
+
+/// The name items of every row of a game's file: the row in its folder and the favorites' copy.
+QList<QStandardItem*> NameItemsOfGame(const QStandardItemModel& library, const QString& game_path) {
+    const QString key = Switch2MarkKey(game_path);
+    QList<QStandardItem*> found;
+    const auto collect = [&](const QStandardItem* parent) {
+        for (int row = 0; row < parent->rowCount(); ++row) {
+            QStandardItem* name_item = parent->child(row, GameListModel::COLUMN_NAME);
+            if (name_item != nullptr &&
+                name_item->data(GameListItem::TypeRole).toInt() ==
+                    static_cast<int>(GameListItemType::Game) &&
+                Switch2MarkKey(name_item->data(GameListItemPath::FullPathRole).toString())
+                        .compare(key, Qt::CaseInsensitive) == 0) {
+                found.append(name_item);
+            }
+        }
+    };
+    // Games sit at the top level in the flat list, and under their folder (or Favorites) in
+    // the tree.
+    collect(library.invisibleRootItem());
+    for (int top = 0; top < library.rowCount(); ++top) {
+        if (const QStandardItem* group = library.item(top)) {
+            collect(group);
+        }
+    }
+    return found;
+}
+} // namespace
+
+bool GameListModel::IsMarkedSwitch2(const QString& game_path) {
+    return UISettings::values.switch2_marked_games.contains(Switch2MarkKey(game_path),
+                                                            Qt::CaseInsensitive);
+}
+
+bool GameListModel::ShowsAsSwitch2(const QString& game_path) const {
+    const QList<QStandardItem*> name_items = NameItemsOfGame(*this, game_path);
+    return !name_items.isEmpty() &&
+           name_items.front()->data(GameListItemPath::Switch2Role).toBool();
+}
+
+void GameListModel::SetMarkedSwitch2(const QString& game_path, bool marked) {
+    auto& games = UISettings::values.switch2_marked_games;
+    const QString key = Switch2MarkKey(game_path);
+    games.removeIf([&key](const QString& game) {
+        return game.compare(key, Qt::CaseInsensitive) == 0;
+    });
+    if (marked) {
+        games.append(key);
+    }
+    for (QStandardItem* name_item : NameItemsOfGame(*this, game_path)) {
+        name_item->setData(marked, GameListItemPath::Switch2Role);
+    }
+}
+
+void GameListModel::UpdatePlayTime(u64 program_id) {
+'@
+Save-Source $path $text
+
+$path = 'lichii/game/game_list.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+            [this, game_file, is_hidden] { SetGameHidden(game_file, !is_hidden); });
+'@ @'
+            [this, game_file, is_hidden] { SetGameHidden(game_file, !is_hidden); });
+    // The badge and the tab only. A Switch 2 edition packed around the Switch 1 program reads as
+    // a Switch 1 game, and shares the title ID and the artwork with the Switch 1 release.
+    const bool is_marked_switch2 = GameListModel::IsMarkedSwitch2(game_file);
+    if (program_id != 0 && (is_marked_switch2 || !item_model->ShowsAsSwitch2(game_file))) {
+        QAction* mark_switch2 = context_menu.addAction(
+            OwnText("Show as a Switch 2 game", u"Switch 2 \uAC8C\uC784\uC73C\uB85C \uD45C\uC2DC"));
+        mark_switch2->setCheckable(true);
+        mark_switch2->setChecked(is_marked_switch2);
+        connect(mark_switch2, &QAction::triggered, this, [this, game_file](bool checked) {
+            item_model->SetMarkedSwitch2(game_file, checked);
+            ApplyFilter();
+            m_currentView->viewport()->update();
+            emit SaveConfig();
+        });
+    }
+'@
+Save-Source $path $text
+
+$path = 'qt_common/game_list/worker.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include <QSet>
+'@ @'
+#include <QSet>
+#include <QStorageInfo>
+'@
+$text = Swap-Text $text @'
+void AppendStamp(QDataStream& stream, const QString& path) {
+'@ @'
+/// Whether a folder's time changes when something is put into the folder. On exFAT and FAT it
+/// does not, so a game added there while the program was closed was never seen.
+bool FolderTimesFollowContents(const QString& path) {
+    return !QStorageInfo{path}.fileSystemType().toUpper().contains("FAT");
+}
+
+void AppendStamp(QDataStream& stream, const QString& path) {
+'@
+$text = Swap-Text $text @'
+        if (stopped() || InstalledType(source.path)) {
+            continue;
+        }
+
+        const auto read = [&](const fs::path& path) {
+'@ @'
+        if (stopped() || InstalledType(source.path)) {
+            continue;
+        }
+        // A full scan lists such a volume's folders again; the files keep their own check.
+        const bool list_again =
+            changed_paths.isEmpty() && !FolderTimesFollowContents(source.path);
+
+        const auto read = [&](const fs::path& path) {
+'@
+$text = Swap-Text $text @'
+                                     return Scan::InDirectory(key, changed);
+                                 }));
+'@ @'
+                                     return Scan::InDirectory(key, changed);
+                                 })) ||
+                                list_again;
+'@
+Save-Source $path $text
