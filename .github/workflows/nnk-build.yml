@@ -35,6 +35,8 @@ name: nnk-build
 # Then: v8.013, that notice as the program's own card.
 # Then: v8.014, the library's Switch 2 mark and new games on exFAT.
 # Then: v8.015, the name in the lobby can be copied.
+# Then: v8.016, also by a left click.
+# Then: v8.101, upstream fixes after build-861.
 # v6m: v6k with official fixes of 28 and 29 December (the last edit step).
 # v6k: v6j with the fixes of the fifth and sixth review rounds (the last edit steps).
 # v6j: v6i with the fixes of the fourth review round and a library window that keeps its place (the three last edit steps).
@@ -101,7 +103,7 @@ jobs:
     fail-fast: false
     matrix:
       include:
-        - variant: v8.015
+        - variant: v8.101
           later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
           picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
   env:
@@ -11149,7 +11151,7 @@ jobs:
       file=$(cygpath -u "$RUNNER_TEMP")/oot-650base.ps1
       curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$file" \
         "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/oot-650base.ps1"
-      echo "53d2f1b750477ee566b5782f99a020428ea26c7c427fe025b9475c2bec799a9d  $file" | sha256sum -c -
+      echo "9bed3426f5285fbb4d064b80cf763f3f895e4d26dc2d23c3f678b1d6e11ec680  $file" | sha256sum -c -
       pwsh -NoProfile -File "$(cygpath -w "$file")" -Root "$GITHUB_WORKSPACE"
       git diff --stat | tail -n 1
 

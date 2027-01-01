@@ -15,6 +15,14 @@
 # 14. One copy of the program at a time from one folder, of whichever version.
 # 15. The library: a file can be marked as a Switch 2 game; folders on exFAT and FAT are listed again at every start.
 # 16. The lobby: a right-click on the selected game's name copies the whole name.
+# 17. The lobby: a left click on the name offers the copy too.
+# 18. Tools that fetch, check and apply upstream commits. Then upstream changes after build-861:
+# 19. Upstream shader fixes: #4331, #4370, #4389, #4390, #4399.
+# 20. Upstream library and install fixes: #4350, #4412, #4392, #4349, #4402, and two guards round a NAND install.
+# 21. Upstream file system fixes: #4410, #4404, #4364, #4446, #4336.
+# 22. Upstream graphics and memory fixes: #4422, #4413, #4385.
+# 23. Upstream CPU translator: #4439, #4440 and the floating-point fast paths of #4435.
+# 24. Upstream #4435 in parts: thread wake-ups, timing, macro state reuse.
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -2665,5 +2673,883 @@ $text = Swap-Text $text @'
         copy_menu.exec(title->mapToGlobal(at));
     });
     column->addWidget(title);
+'@
+Save-Source $path $text
+
+# ---- 17. the lobby: a left click on the selected game's name offers the copy too
+$path = 'lichii/spotlight/hero.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include <algorithm>
+#include <string>
+'@ @'
+#include <algorithm>
+#include <functional>
+#include <string>
+#include <utility>
+'@
+$text = Swap-Text $text @'
+// Hero content with every row shown: metadata 24, title 50, online 20, gap 8, buttons 44 and five
+'@ @'
+/// Calls back for a left click on the text of a label, not on the empty part beside the text.
+class TextClick final : public QObject {
+public:
+    TextClick(QLabel* label_, std::function<void(const QPoint&)> clicked_)
+        : QObject(label_), label(label_), clicked(std::move(clicked_)) {
+        label->installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::MouseButtonPress) {
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            const QPoint at = mouse->position().toPoint();
+            if (mouse->button() == Qt::LeftButton &&
+                at.x() <= label->fontMetrics().horizontalAdvance(label->text())) {
+                clicked(at);
+                return true;
+            }
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    QLabel* label;
+    std::function<void(const QPoint&)> clicked;
+};
+
+// Hero content with every row shown: metadata 24, title 50, online 20, gap 8, buttons 44 and five
+'@
+$text = Swap-Text $text @'
+    // A right-click on the name copies the whole name, also when the label cuts it short.
+    title->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(title, &QWidget::customContextMenuRequested, this, [this](const QPoint& at) {
+        if (!has_game || title_text.isEmpty()) {
+            return;
+        }
+        QMenu copy_menu(this);
+        QAction* copy_name =
+            copy_menu.addAction(OwnText("Copy name", u"\uC774\uB984 \uBCF5\uC0AC"));
+        connect(copy_name, &QAction::triggered, this,
+                [this] { QGuiApplication::clipboard()->setText(title_text); });
+        copy_menu.exec(title->mapToGlobal(at));
+    });
+'@ @'
+    // A click on the name, left or right, offers to copy the whole name, also when the label cuts
+    // it short.
+    const auto offer_copy = [this](const QPoint& at) {
+        if (!has_game || title_text.isEmpty()) {
+            return;
+        }
+        QMenu copy_menu(this);
+        QAction* copy_name =
+            copy_menu.addAction(OwnText("Copy name", u"\uC774\uB984 \uBCF5\uC0AC"));
+        connect(copy_name, &QAction::triggered, this,
+                [this] { QGuiApplication::clipboard()->setText(title_text); });
+        copy_menu.exec(title->mapToGlobal(at));
+    };
+    title->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(title, &QWidget::customContextMenuRequested, this, offer_copy);
+    new TextClick(title, offer_copy);
+'@
+Save-Source $path $text
+
+# ---- 18. tools for upstream commits: a commit's .diff is fetched, checked against its SHA-256 and applied hunk by hunk.
+# A hunk goes in only where its old text (context and removed lines, whole lines) stands exactly once, or where -Pick
+# names which of several places is meant. Anything else stops the build. Tests and documentation are left out.
+$UpstreamDir = if ($env:UPSTREAM_DIFFS) { $env:UPSTREAM_DIFFS } else { Join-Path ([IO.Path]::GetTempPath()) 'upstream_diffs' }
+function Get-Upstream($sha, $sum) {
+    $file = Join-Path $UpstreamDir "$sha.diff"
+    if (-not (Test-Path $file)) {
+        if (-not (Test-Path $UpstreamDir)) { New-Item -ItemType Directory $UpstreamDir -Force | Out-Null }
+        $url = "https://github.com/zortos293/Lichii/commit/$sha.diff"
+        for ($try = 1; ; $try++) {
+            try { Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing; break }
+            catch { if ($try -ge 5) { throw }; Start-Sleep -Seconds (5 * $try) }
+        }
+    }
+    $got = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+    if ($got -ne $sum) { throw "checksum of $sha.diff: $got" }
+    [IO.File]::ReadAllText($file) -replace "`r", ''
+}
+function Use-Upstream($sha, $sum, [string[]]$Only = @('src/*'), [string[]]$Skip = @(), [hashtable]$Pick = @{}) {
+    $lines = (Get-Upstream $sha $sum).TrimEnd("`n") -split "`n"
+    $used = @{}
+    $path = ''; $isNew = $false; $hunk = 0; $old = $null; $new = $null; $text = $null; $take = $false; $done = 0
+    $flush = {
+        if ($null -ne $old -and $take) {
+            $key = "$path#$hunk"
+            if ($Skip -contains $key) { $used[$key] = $true }
+            elseif ($isNew) {
+                if ($null -ne $text) { throw "$key : a second hunk for a new file" }
+                $text = ($new -join "`n") + "`n"
+            } else {
+                if ($null -eq $text) {
+                    $text = [IO.File]::ReadAllText("$Root/$path")
+                    if ($text.Contains("`r")) { throw "$path has CR line ends" }
+                }
+                $body = "`n" + $text; if (-not $body.EndsWith("`n")) { $body += "`n" }
+                $from = "`n" + ($old -join "`n") + "`n"; $to = "`n" + ($new -join "`n") + "`n"
+                $at = New-Object 'Collections.Generic.List[int]'
+                for ($i = $body.IndexOf($from, [StringComparison]::Ordinal); $i -ge 0; $i = $body.IndexOf($from, $i + 1, [StringComparison]::Ordinal)) { $at.Add($i) }
+                $which = 0
+                if ($at.Count -eq 0) { throw "$key : old text not found" }
+                if ($at.Count -gt 1) {
+                    if (-not $Pick.ContainsKey($key)) { throw "$key : old text stands $($at.Count) times" }
+                    $which = [int]$Pick[$key] - 1; $used[$key] = $true
+                    if ($which -lt 0 -or $which -ge $at.Count) { throw "$key : no place $($Pick[$key])" }
+                } elseif ($Pick.ContainsKey($key)) { throw "$key : stands once, -Pick not needed" }
+                $body = $body.Substring(0, $at[$which]) + $to + $body.Substring($at[$which] + $from.Length)
+                $text = $body.Substring(1)
+            }
+            $done++
+        }
+        $old = $null; $new = $null
+    }
+    $save = {
+        if ($take -and $null -ne $text) {
+            $dir = Split-Path "$Root/$path"
+            if (-not (Test-Path $dir)) { New-Item -ItemType Directory $dir -Force | Out-Null }
+            [IO.File]::WriteAllText("$Root/$path", $text, $enc)
+        }
+        $text = $null
+    }
+    foreach ($l in ($lines + 'diff --git a/end b/end')) {
+        if ($l.StartsWith('diff --git ')) {
+            . $flush; . $save
+            if ($l -notmatch '^diff --git a/(\S+) b/(\S+)$') { throw "diff line: $l" }
+            if ($Matches[1] -ne $Matches[2]) { throw "renamed: $l" }
+            $path = $Matches[2]; $isNew = $false; $hunk = 0
+            $take = $path -ne 'end' -and $path -notlike 'src/tests/*' -and $path -notlike '*.md' -and
+                    @($Only | Where-Object { $path -like $_ }).Count -gt 0
+            if ($take -and $Skip -contains $path) { $take = $false; $used[$path] = $true }
+            continue
+        }
+        if ($null -eq $old) {
+            if ($l.StartsWith('new file mode')) { $isNew = $true }
+            elseif ($take -and ($l.StartsWith('deleted file mode') -or $l.StartsWith('rename ') -or $l.StartsWith('Binary files') -or $l.StartsWith('GIT binary'))) { throw "$path : $l" }
+        }
+        if ($l.StartsWith('@@ ')) {
+            . $flush
+            $hunk++; $old = New-Object 'Collections.Generic.List[string]'; $new = New-Object 'Collections.Generic.List[string]'
+            continue
+        }
+        if ($null -ne $old) {
+            if ($l -eq '') { $old.Add(''); $new.Add('') }
+            elseif ($l[0] -eq ' ') { $old.Add($l.Substring(1)); $new.Add($l.Substring(1)) }
+            elseif ($l[0] -eq '-') { $old.Add($l.Substring(1)) }
+            elseif ($l[0] -eq '+') { $new.Add($l.Substring(1)) }
+            elseif ($l[0] -ne '\') { throw "$path#$hunk : line $l" }
+        }
+    }
+    foreach ($k in (@($Skip) + @($Pick.Keys))) { if (-not $used.ContainsKey($k)) { throw "$sha : nothing matched $k" } }
+    if ($done -eq 0) { throw "$sha : no hunk taken" }
+    "$($sha.Substring(0, 8)): $done hunks"
+}
+
+# ---- 19. Upstream shader fixes: #4331, #4370, #4389, #4390, #4399.
+# ---- shaders: five upstream commits for the shader cache writer, the precache count and the recompiler
+
+# #4331: relinked cache records are shared with the writer and written in batches of at most 4 MiB.
+# The third hunk of vk_pipeline_cache.cpp by hand: our RelinkUsedPipelines has no compute argument.
+Use-Upstream '1936ea165395959916cb168174c954413d990040' '973bef4c3625b04683c15813cfb16400b695b6ebee3dc13267bbbab9343bcdff' -Skip @('src/video_core/renderer_vulkan/vk_pipeline_cache.cpp#3')
+$path = 'video_core/renderer_vulkan/vk_pipeline_cache.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+            for (const CacheV2::LogAppend& append :
+                 RelinkUsedPipelines(log->parsed.live, relinked_appends, MaxUsedPipelineAge(device),
+                                     used_pipelines)) {
+'@ @'
+            for (const CacheV2::LogAppend& append : RelinkUsedPipelines(
+                     log->parsed.live, *relinked_appends, MaxUsedPipelineAge(device),
+                     used_pipelines)) {
+'@
+Save-Source $path $text
+
+# #4370: the loading bar shows 100% only when all is done, and the precache reports its last count.
+Use-Upstream '6976d1d99c5b0339d4a0514cff89484f9ccdb2f8' '328bc90ee77c13191961b57accfa4c00c9da21dbb2d0750ebe9addef2b3a07e5'
+
+# #4389: uniform ISETP.EX. The first hunk by hand: upstream's line above it names more opcodes.
+Use-Upstream '1537e116de624dd84d879712ad550322efe1b9e0' 'a67cfe823cd2d6918852f64b695a23f95e22219fdf43b60f8c73256ee4e8d905' -Skip @('src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#1')
+$path = 'shader_recompiler/frontend/ampere/lower_to_maxwell.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+            const u32 reg = insn.Bits(bit, 8);
+            if (reg >= (uses_uniform_bank ? high_uniform_base : 246U) && reg < 255)
+                requires_shadow = true;
+'@ @'
+            // Uniform comparisons keep the low-word predicate at bits 68-71 in the EX form.
+            if (bit == 64 && (opcode == 0x28c || opcode == 0x88c)) continue;
+            const u32 reg = insn.Bits(bit, 8);
+            if (reg >= (uses_uniform_bank ? high_uniform_base : 246U) && reg < 255)
+                requires_shadow = true;
+'@
+# #4390: uniform SHF.R.U64, low result. By hand: upstream has lines here that our tree lacks.
+$text = Swap-Text $text @'
+            if (opcode == 0x219 && shift_operand &&
+                (insn.words[2] & ~0xffU) == 0x00001200U) {
+'@ @'
+            const u32 fast_mask = opcode == 0xc19 ? ~0x08000000U : ~0U;
+            if ((opcode == 0x219 || opcode == 0xc19) && shift_operand && shift != ~0U &&
+                (insn.words[2] & fast_mask & ~0xffU) == 0x00001200U) {
+'@
+Save-Source $path $text
+
+# #4399: fewer allocations in the recompiler's passes. Without structured_control_flow.cpp:
+# the function it changes (EmptyUnreachedBlocks) is not in our tree.
+Use-Upstream '9b068d4f439a0a7e7147d625145f2e5372397d87' '99e70bc6e0ee672948e37e1ded7b7d0c8ea584f688d1f665370577d1640c3612' -Skip @('src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp')
+
+# ---- 20. Upstream library and install fixes: #4350, #4412, #4392, #4349, #4402, and two guards round a NAND install.
+# ---- v8.101 library: the game list scan, installs to the NAND, screenshots at a stop, settings scope
+
+# #4350: a new scan forgets that the one before it had shown a cached list.
+Use-Upstream '18a3a6e417fdfded4855cc40b8d711c0ec69da24' '00740a566194f8a4aecf4daac987ed020b9371c7ef8ddccbf945f712533e8962'
+
+# #4412: the scan is stopped before a firmware or key install replaces the content factories it reads.
+Use-Upstream 'abfe6cfbd088c4dabcf1e105dc85797c1c4d5e51' '83d79e4acc816f2d7070d388744ac8d69b61bd80c21d53f5bb17b85158b68ce3' -Skip @(
+    'src/lichii/game/game_list.cpp', 'src/lichii/game/game_list.h#1', 'src/lichii/main_window.cpp#1',
+    'src/qt_common/util/content.cpp#1', 'src/qt_common/util/content.cpp#4')
+
+# #4392: an installed NCA is replaced by copy, rename and only then delete, with rollback.
+Use-Upstream '203829e972fab46a3af3a112274795bc96c0a900' 'c68ef65a03c52b52be6649165cf376cd653c27df8f41ffdd3be5c0d28215e8df'
+
+# #4402: whether the global or a game's settings are edited ends with the dialog.
+Use-Upstream 'b9eb92dc0befc4ba4d203da389fcecceba603838' 'a2366deb5bb78ff9e1f73f2c26305d7b41d1b98dc471082cbeb4cb5fed6f3f6d' -Skip @(
+    'src/lichii/configuration/configure_dialog.h#2', 'src/lichii/configuration/configure_per_game.h#2',
+    'src/lichii/main_window.cpp')
+
+# #4412 by hand, and our own hold of the scan while files are installed to the NAND.
+$path = 'qt_common/game_list/model.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    std::function<void()> PauseScanAndWait();
+'@ @'
+    std::function<void()> PauseScanAndWait();
+    /// Stops the running scan, waits for it and lets no other start until the hold ends, whoever
+    /// turns the scan on or asks for one meanwhile. A scan stopped or asked for starts then.
+    void HoldScan(bool hold);
+    bool IsScanHeld() const {
+        return scan_held;
+    }
+'@
+$text = Swap-Text $text @'
+    bool scan_enabled = true;
+'@ @'
+    bool scan_enabled = true;
+    bool scan_held = false;
+    bool scan_after_hold = false;
+'@
+Save-Source $path $text
+
+$path = 'qt_common/game_list/model.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include <QFileInfo>
+'@ @'
+#include <QFileInfo>
+#include <QPointer>
+'@
+$text = Swap-Text $text @'
+void GameListModel::PopulateAsync(QVector<UISettings::GameDir>& game_dirs) {
+    if (!scan_enabled || system.IsPoweredOn()) {
+        return;
+    }
+'@ @'
+void GameListModel::HoldScan(bool hold) {
+    if (hold == scan_held) {
+        return;
+    }
+    scan_held = hold;
+    if (hold) {
+        scan_after_hold = scan_in_progress;
+        StopWorker();
+    } else if (std::exchange(scan_after_hold, false)) {
+        PopulateAsync(UISettings::values.game_dirs);
+    } else {
+        ScheduleDirectoryChanges();
+    }
+}
+
+void GameListModel::PopulateAsync(QVector<UISettings::GameDir>& game_dirs) {
+    if (!scan_enabled || system.IsPoweredOn()) {
+        return;
+    }
+    if (scan_held) {
+        scan_after_hold = true;
+        return;
+    }
+'@
+$text = Swap-Text $text @'
+    if (scan_queued || scan_in_progress || !scan_enabled || system.IsPoweredOn() ||
+'@ @'
+    if (scan_queued || scan_in_progress || !scan_enabled || scan_held || system.IsPoweredOn() ||
+'@
+$text = Swap-Text $text @'
+        if (scan_in_progress || !scan_enabled || system.IsPoweredOn()) {
+'@ @'
+        if (scan_in_progress || !scan_enabled || scan_held || system.IsPoweredOn()) {
+'@
+Save-Source $path $text
+
+$path = 'lichii/game/game_list.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include <atomic>
+#include <memory>
+'@ @'
+#include <atomic>
+#include <functional>
+#include <memory>
+'@
+$text = Swap-Text $text @'
+    std::function<void()> PauseScanAndWait();
+'@ @'
+    std::function<void()> PauseScanAndWait();
+    /// Keeps every scan from running while files are installed to the NAND (GameListModel).
+    void HoldScan(bool hold);
+    bool IsScanHeld() const;
+'@
+Save-Source $path $text
+
+$path = 'lichii/game/game_list.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    item_model->SetScanEnabled(enabled, stop_worker);
+}
+'@ @'
+    item_model->SetScanEnabled(enabled, stop_worker);
+}
+
+std::function<void()> GameList::PauseScanAndWait() {
+    return item_model->PauseScanAndWait();
+}
+
+void GameList::HoldScan(bool hold) {
+    item_model->HoldScan(hold);
+}
+
+bool GameList::IsScanHeld() const {
+    return item_model->IsScanHeld();
+}
+'@
+Save-Source $path $text
+
+$path = 'qt_common/util/content.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    std::atomic<bool> cancelled{false};
+};
+
+'@ @'
+    std::atomic<bool> cancelled{false};
+};
+
+std::function<std::function<void()>()> scan_pause;
+
+class ScanPauseGuard {
+public:
+    ScanPauseGuard() {
+        if (scan_pause) {
+            resume = scan_pause();
+        }
+    }
+    ~ScanPauseGuard() {
+        if (resume) {
+            resume();
+        }
+    }
+    ScanPauseGuard(const ScanPauseGuard&) = delete;
+    ScanPauseGuard& operator=(const ScanPauseGuard&) = delete;
+
+private:
+    std::function<void()> resume;
+};
+
+'@
+$text = Swap-Text $text @'
+    if (key_source_location.isEmpty())
+        return;
+
+'@ @'
+    if (key_source_location.isEmpty())
+        return;
+
+    const ScanPauseGuard pause;
+
+'@
+Save-Source $path $text
+
+# #4402 by hand: the member stands first, so it is set before the pages are built.
+$path = 'lichii/configuration/configure_dialog.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    std::unique_ptr<Ui::ConfigureDialog> ui;
+'@ @'
+    Settings::ConfiguringGlobalScope configuring_global_scope{true};
+    std::unique_ptr<Ui::ConfigureDialog> ui;
+'@
+Save-Source $path $text
+
+$path = 'lichii/configuration/configure_per_game.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    std::unique_ptr<Ui::ConfigurePerGame> ui;
+'@ @'
+    Settings::ConfiguringGlobalScope configuring_global_scope{false};
+    std::unique_ptr<Ui::ConfigurePerGame> ui;
+'@
+Save-Source $path $text
+
+$path = 'lichii/main_window.cpp'
+$text = Read-Source $path
+# #4412 by hand.
+$text = Swap-Text $text @'
+MainWindow::~MainWindow() {
+'@ @'
+MainWindow::~MainWindow() {
+    QtCommon::Content::SetScanPause({});
+'@
+# #4402 by hand.
+$text = Swap-Text $text @'
+    Settings::SetConfiguringGlobal(true);
+    settings_window_open = true;
+'@ @'
+    settings_window_open = true;
+'@
+$text = Swap-Text $text @'
+    Settings::SetConfiguringGlobal(false);
+    settings_window_open = true;
+'@ @'
+    settings_window_open = true;
+'@
+# #4349: no screenshot while the game shuts down. Disabled after the wait for a save state, whose
+# end updates the menu.
+$text = Swap-Text $text @'
+    ui->action_Capture_Screenshot->setEnabled(emulation_running && !is_paused);
+'@ @'
+    ui->action_Capture_Screenshot->setEnabled(emulation_running && !is_paused &&
+                                              !QtCommon::system->IsShuttingDown());
+'@
+$text = Swap-Text $text @'
+    if (state_toast != nullptr) {
+        state_toast->hide();
+    }
+
+    // Closing Lichii itself (e.g. Alt+F4) leaves from fullscreen; only Stop returns to the list.
+'@ @'
+    if (state_toast != nullptr) {
+        state_toast->hide();
+    }
+    ui->action_Capture_Screenshot->setEnabled(false);
+
+    // Closing Lichii itself (e.g. Alt+F4) leaves from fullscreen; only Stop returns to the list.
+'@
+$text = Swap-Text $text @'
+    if (QtCommon::emu_thread == nullptr || !QtCommon::emu_thread->IsRunning() || stop_requested ||
+        !QtCommon::system->IsPoweredOn())
+        return;
+'@ @'
+    if (QtCommon::emu_thread == nullptr || !QtCommon::emu_thread->IsRunning() || stop_requested ||
+        QtCommon::system->IsShuttingDown() || !QtCommon::system->IsPoweredOn())
+        return;
+'@
+# Our own: no scan and no game start while files are installed to the NAND.
+$text = Swap-Text $text @'
+    ui->action_Install_File_NAND->setEnabled(false);
+
+'@ @'
+    ui->action_Install_File_NAND->setEnabled(false);
+    // The install changes the lists of installed titles, which the scan reads without a lock. A
+    // scan asked for meanwhile, also the one at the end of this function, starts when it returns.
+    game_list->HoldScan(true);
+    SCOPE_EXIT {
+        game_list->HoldScan(false);
+    };
+
+'@
+$text = Swap-Text $text @'
+    if (shutdown_game_in_progress) {
+        return;
+    }
+
+    disconnect(library_launch_connection);
+'@ @'
+    if (shutdown_game_in_progress) {
+        return;
+    }
+    if (game_list->IsScanHeld()) {
+        LOG_WARNING(Frontend, "No game starts while files are installed to the NAND");
+        return;
+    }
+
+    disconnect(library_launch_connection);
+'@
+Save-Source $path $text
+
+# ---- 21. Upstream file system fixes: #4410, #4404, #4364, #4446, #4336.
+# ---- v8.101 files: upstream commits for packages, the library scan and saves
+# #4410: an NCA inside a package that no loader recognises is an error, not a crash on its missing folder.
+Use-Upstream '365d55e83e2e89969337360668505ccbc576e5f8' '59d29e129eef87d56b2dd8b3189da05cf5585e14c14c1d177efab23151750641'
+
+# #4404: a NUP package that records only its ExeFS gets the romfs folder beside it.
+Use-Upstream 'a198217b05a9465e3a377ed304b46ca83d8402df' '2065b5f2bf12cbd79630495d7a42aba3b42a5b67c9386fcc0d5ff9258f9bfc94'
+
+# #4364: the game list marks only the update that the game starts with as active (scan cache version 6 to 7).
+Use-Upstream '83669552fcbba2d371661be94cabbf91e97c073f' 'cc01345976980cb08f6ef0e37642807e025308d65102f1287fd995d31d48f1d0'
+
+# #4446: CreateSaveDataFileSystem reads the identity of the save before its sizes. The .cpp by hand: no RequireController here.
+Use-Upstream '2b1f4d09d7247bcdce4a8ee5dc255eb0ca512cb1' 'a43a3f40173e7e01f99e246998e0ea8053128389df35cc1288d68bf44f968f56' -Only @('src/core/*') -Skip @('src/core/hle/service/filesystem/fsp/fsp_srv.cpp')
+$path = 'core/hle/service/filesystem/fsp/fsp_srv.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+Result FSP_SRV::CreateSaveDataFileSystem(FileSys::SaveDataCreationInfo save_create_struct,
+                                         FileSys::SaveDataAttribute save_struct, u128 uid) {
+    LOG_DEBUG(Service_FS, "called save_struct = {}, uid = {:016X}{:016X}", save_struct.DebugInfo(),
+              uid[1], uid[0]);
+
+    FileSys::VirtualDir save_data_dir{};
+    R_RETURN(save_data_controller->CreateSaveData(&save_data_dir, FileSys::SaveDataSpaceId::User,
+                                                  save_struct));
+'@ @'
+// A SaveDataMetaInfo follows, for the thumbnail file, which we don't create.
+Result FSP_SRV::CreateSaveDataFileSystem(FileSys::SaveDataAttribute save_struct,
+                                         FileSys::SaveDataCreationInfo save_create_struct) {
+    LOG_DEBUG(Service_FS, "called save_struct = {}, space_id = {}", save_struct.DebugInfo(),
+              save_create_struct.space_id);
+
+    FileSys::VirtualDir save_data_dir{};
+    R_RETURN(save_data_controller->CreateSaveData(&save_data_dir, save_create_struct.space_id,
+                                                  save_struct));
+'@
+Save-Source $path $text
+
+# #4336: game shortcuts use the library's custom artwork, keep transparency and get no empty icon path.
+# First the one line an earlier upstream commit changed, so that every hunk of this one fits.
+$path = 'qt_common/util/game.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+        icon_image_file = control.second->ReadAllBytes();
+'@ @'
+        // A package's icon entry can claim far more than its NCA holds.
+        icon_image_file = FileSys::ReadDeliveredBytes(*control.second, control.second->GetSize());
+'@
+Save-Source $path $text
+Use-Upstream '79a110dad27851cb37bb080aacc5cf9f0a2ae23c' 'f88790a2dab1b35fcfc4b7e7a83727d1c48d74b194a268896e04e2d09bdafb99'
+
+# ---- 22. Upstream graphics and memory fixes: #4422, #4413, #4385.
+# ---- v8.101 gfxmem: upstream #4422 and #4385 (#4413 is left out: it also needs a line in video_core/gpu_trace/state.cpp)
+
+# #4422: a composite that throws stops the game cleanly, and a dropped sync request keeps its waiter until its action ends.
+# Hunk 4 of due_composites.h (the loop of Run and the new Fail) is placed by hand: our class has Drop() between them.
+Use-Upstream 'e0e054b748dc1587f53f993323db1ca2ebda7e58' 'd209e45a474e2c0a4259ecc970302ce90d14f2199291bd982b2329ebde413a21' -Only @('src/video_core/due_composites.h', 'src/video_core/gpu.cpp') -Skip @('src/video_core/due_composites.h#4')
+$path = 'video_core/due_composites.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+        while (!due.empty()) {
+            const Present present = std::move(due.front());
+            due.pop_front();
+            lk.unlock();
+            composite(present.layers);
+            if (present.done) {
+                present.done();
+            }
+            lk.lock();
+        }
+'@ @'
+        while (!failed && !due.empty()) {
+            const Present present = std::move(due.front());
+            due.pop_front();
+            lk.unlock();
+            try {
+                composite(present.layers);
+                if (present.done) {
+                    present.done();
+                }
+            } catch (const std::exception& e) {
+                Fail(e.what());
+                return;
+            } catch (...) {
+                Fail("unknown exception");
+                return;
+            }
+            lk.lock();
+        }
+'@
+$text = Swap-Text $text @'
+private:
+    struct Present {
+'@ @'
+private:
+    /// Called without `mutex` held: the failure handler stops emulation and may take locks.
+    void Fail(std::string_view reason) {
+        {
+            std::scoped_lock lk{mutex};
+            failed = true;
+        }
+        if (on_failure) {
+            on_failure(reason);
+        }
+    }
+
+    struct Present {
+'@
+Save-Source $path $text
+
+# #4385: SparseLargeVector refuses the entry after its last, and a block access commits exactly the pages it covers.
+# Hunk 5 of sparse_large_vector.h (IsCommittedPage) is placed by hand: the function is public in ours.
+Use-Upstream '0f83d1b618d90301339c29a3ff50c4d495a55722' '247542fa08b3fa4c611b4da5105b37480e450906b54489697744afbd4c6802e5' -Only @('src/common/sparse_large_vector.h', 'src/core/memory.cpp') -Skip @('src/common/sparse_large_vector.h#5')
+$path = 'common/sparse_large_vector.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    [[nodiscard]] constexpr bool IsCommittedPage(std::size_t index) const noexcept {
+        if (index > alloc_size / sizeof(T)) {
+'@ @'
+    [[nodiscard]] constexpr bool IsCommittedPage(std::size_t index) const noexcept {
+        if (index >= size()) {
+'@
+Save-Source $path $text
+
+# ---- 23. Upstream CPU translator: #4439, #4440 and the floating-point fast paths of #4435.
+# ---- v8.101 jit: upstream #4435 (only the FP fast paths and the SVC / memory-check glue), #4439, #4440.
+# NOT taken from #4435: the JIT state pointer moved by 128 bytes with halt_reason / cpsr_nzcv reordered
+# (every JIT_STATE line), the Read128 / WriteCore / Write128Core callbacks, the IR inlining.
+# r15 stays the plain state pointer here, so every state access below is written code.ABI_JIT_PTR + offset.
+
+# #4322 (not taken) gave upstream this helper; the new FP paths call it. Its flag is never set in our
+# tree, so the cold paths stay behind their block, where the code they replace had them.
+$path = 'dynarmic/src/dynarmic/backend/x64/block_of_code.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    /// A64 elide_redundant_zext.
+    bool elide_redundant_zext = false;
+'@ @'
+    /// A64 elide_redundant_zext.
+    bool elide_redundant_zext = false;
+
+    /// A64 fp_codegen. Upstream sets it from its configuration; nothing sets it in this tree.
+    bool fp_codegen = false;
+'@
+Save-Source $path $text
+
+$path = 'dynarmic/src/dynarmic/backend/x64/emit_x64.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+bool IsZeroExtendedU32Producer(IR::Inst* inst) noexcept;
+
+class EmitX64 {
+'@ @'
+bool IsZeroExtendedU32Producer(IR::Inst* inst) noexcept;
+
+inline std::vector<DeferredEmit>& ColdDeferredEmits(BlockOfCode& code, EmitContext& ctx) {
+    return code.fp_codegen && code.HasFarCode() ? ctx.far_deferred_emits : ctx.deferred_emits;
+}
+
+class EmitX64 {
+'@
+Save-Source $path $text
+
+# #4435 part B: scalar FRECPE and FRSQRTE from a table (emit_x64_floating_point.cpp #5, #10), vector
+# FRECPE, FRINTA ties-away and FRSQRTE (emit_x64_vector_floating_point.cpp #7 to #10).
+# Scalar FRINTA ties-away (emit_x64_floating_point.cpp #9) is left out: it reserves two scratch
+# registers inside FPTwoOp, after the NaN branch (the defect our Z1-1 fixed elsewhere).
+# #4435 part C: x0-x7 of a system call in one copy, CheckMemoryAccess inline.
+# Every other hunk of these files is the moved state pointer or the memory callbacks.
+Use-Upstream 'f0693fe1f40c199934515bd6ee21922582fa1975' '2632ec11c760663f3eff62a38588819d07d0af693ef20e2cd9065390545fec4c' -Only @(
+    'src/core/arm/dynarmic/arm_dynarmic_64.cpp',
+    'src/core/arm/dynarmic/arm_dynarmic_64.h',
+    'src/dynarmic/src/dynarmic/backend/arm64/a64_interface.cpp',
+    'src/dynarmic/src/dynarmic/backend/loongarch64/a64_interface.cpp',
+    'src/dynarmic/src/dynarmic/backend/riscv64/a64_interface.cpp',
+    'src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp',
+    'src/dynarmic/src/dynarmic/interface/A64/a64.h'
+) -Skip @(
+    'src/core/arm/dynarmic/arm_dynarmic_64.cpp#1',
+    'src/core/arm/dynarmic/arm_dynarmic_64.cpp#2',
+    'src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp#1',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#3',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#4',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#6',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#7',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#8',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#9',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#11',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#12',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#13',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#14',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#15',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#16',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#17',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#18',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#19',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp#20',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp#2',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp#3',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp#4',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp#5',
+    'src/dynarmic/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp#6'
+)
+
+# The two taken scalar hunks name upstream's moved pointer in three lines (the address of fpsr_exc for
+# the C++ fallback): two new ones in the cold paths, one old line that hunk #5 only renames. All three
+# go back to the form the file uses everywhere else.
+$path = 'dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+            code.lea(code.ABI_PARAM3,
+                     code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
+'@ @'
+            code.lea(code.ABI_PARAM3,
+                     code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+'@ 2
+$text = Swap-Text $text @'
+    code.lea(code.ABI_PARAM3, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.CallFunction(&FP::FPRecipEstimate<FPT>);
+'@ @'
+    code.lea(code.ABI_PARAM3, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.CallFunction(&FP::FPRecipEstimate<FPT>);
+'@
+Save-Source $path $text
+
+# Nothing of the moved pointer may be left: such a line would address the state 128 bytes off.
+foreach ($path in @('dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp',
+                    'dynarmic/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp',
+                    'dynarmic/src/dynarmic/backend/x64/a64_interface.cpp',
+                    'dynarmic/src/dynarmic/backend/x64/emit_x64.h',
+                    'dynarmic/src/dynarmic/backend/x64/block_of_code.h')) {
+    if ((Read-Source $path) -cmatch 'JIT_STATE') { throw "$path names JIT_STATE, the moved state pointer that is not taken" }
+}
+
+# a64.h now uses std::span and did not include it.
+$path = 'dynarmic/src/dynarmic/interface/A64/a64.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include <memory>
+#include <string>
+#include <vector>
+'@ @'
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+'@
+Save-Source $path $text
+
+# #4439: a value can have more than 65535 uses in one long block (the two counters get 32 bits).
+Use-Upstream 'd58b858c9b90665c21a5c033e5ec694f37751e66' 'f7736e1e18ed327e42173a75e4ac2aad1803978907447e038d9c27d79a4e2459' -Only @(
+    'src/dynarmic/src/dynarmic/backend/x64/reg_alloc.h'
+)
+
+# #4440: half-precision FCMLA and FCADD no longer stop at an assertion. Hunk #1 is the check in
+# FCMLA_vec, the first of the two equal places; once it is gone, #4 (FCADD_vec) stands once.
+Use-Upstream '4531d9dde829d8b207258b6586a84f96b7fc3b51' '0fa0eef0fa1f3e4a4fbfaf39412726b6a1dfcc6ec3e8f5ae3cde1c3e58f33371' -Only @(
+    'src/dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_three_same_extra.cpp',
+    'src/dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_vector_x_indexed_element.cpp'
+) -Pick @{
+    'src/dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_three_same_extra.cpp#1' = 1
+}
+
+# ---- 24. Upstream #4435 in parts: thread wake-ups, timing, macro state reuse.
+# ---- v8.101 perf: parts of upstream #4435 that stand alone.
+# NOT taken from #4435: the dirty marking of guest writes (gpu_dirty_memory_manager.h, memory.cpp/.h,
+# core.cpp, device_memory_manager.*), the VI conductor / container and nx2_gsv changes, frame_stats,
+# the syncpoint mirror callbacks, the gpu_trace recorder, gpu_split.*, nx2_render_follower.h,
+# vk_scheduler.*, buffer_cache*, vk_graphics_pipeline*, kepler_compute, the query cache's report pool.
+
+# #4435 core part B: Event::Set notifies the condition variable only while a thread waits on it
+# (cv_waiters, counted under the mutex), WaitForFlag pauses between checks on a CPU with neither
+# MONITORX nor WAITPKG, SetEnteredKernel stores only the first time (thread.cpp #1 to #5,
+# thread.h #1 to #3, k_thread.h #1).
+# #4435 core part C, second place: a reschedule wakes the timer thread only when it waits with an
+# empty queue or the new time is inside the margin of the queue's top (core_timing.cpp #2).
+# #4435 video: the front's macro JIT keeps one state and zeroes only the registers a macro can read
+# before it writes them (macro_turing_jit.h #1 to #8, maxwell_3d.cpp #3, #6, #7), constant buffer
+# data words take the short way in FrontWrite / FrontCallIncreasing (maxwell_3d.cpp #4, #5), a DMA
+# read inside one page asks the rasterizer directly and reads into 64 words on the stack
+# (macro.cpp #1, #2).
+# #4435 video, small: the tracker answers a query inside one 64-page word from the word itself
+# (memory_tracker_base.h #1, #3, #5), FlushRegion on the back skips the query cache when no report
+# is pending (vk_rasterizer.cpp #1).
+# Left out of these files: maxwell_3d.cpp #1, #2 and maxwell_3d.h (the bound constant buffer memo
+# needs DeviceUncacheGeneration of the part not taken), memory_tracker_base.h #2 (inside #4407's
+# IsRegionTrackedClean, which this tree does not have), memory_tracker_base.h #4 with
+# word_manager.h (an engine write would clear the GPU bits of its pages: upstream pairs it with the
+# write notification change not taken here), vk_rasterizer.cpp #2 to #4 (that notification change).
+Use-Upstream 'f0693fe1f40c199934515bd6ee21922582fa1975' '2632ec11c760663f3eff62a38588819d07d0af693ef20e2cd9065390545fec4c' -Only @(
+    'src/common/thread.cpp',
+    'src/common/thread.h',
+    'src/core/core_timing.cpp',
+    'src/core/hle/kernel/k_thread.h',
+    'src/video_core/buffer_cache/memory_tracker_base.h',
+    'src/video_core/engines/maxwell_3d.cpp',
+    'src/video_core/macro.cpp',
+    'src/video_core/macro_turing_jit.h',
+    'src/video_core/renderer_vulkan/vk_rasterizer.cpp'
+) -Skip @(
+    'src/core/core_timing.cpp#1',
+    'src/video_core/buffer_cache/memory_tracker_base.h#2',
+    'src/video_core/buffer_cache/memory_tracker_base.h#4',
+    'src/video_core/engines/maxwell_3d.cpp#1',
+    'src/video_core/engines/maxwell_3d.cpp#2',
+    'src/video_core/renderer_vulkan/vk_rasterizer.cpp#2',
+    'src/video_core/renderer_vulkan/vk_rasterizer.cpp#3',
+    'src/video_core/renderer_vulkan/vk_rasterizer.cpp#4'
+)
+
+# #4435 core part C, first place (core_timing.cpp #1), by hand: this tree still erased the extra
+# entries of an event while it walked the queue. Upstream's form: the handles are collected in the
+# walk and erased after it, and the event's old time is no longer kept (the wake test above does
+# not read it any more). No event time, clock or firing thread changes.
+$path = 'core/core_timing.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+        bool updated = false;
+        s64 previous_time = (std::numeric_limits<s64>::max)();
+        std::optional<heap_t::handle_type> existing_handle;
+        for (auto itr = event_queue.begin(); itr != event_queue.end(); ++itr) {
+            if (itr->type_ptr == target_ptr) {
+                if (!existing_handle) {
+                    existing_handle = itr->handle;
+                    previous_time = itr->time;
+                } else {
+                    // Rare duplicate: fall back to erasing extras below.
+                    previous_time = (std::min)(previous_time, itr->time);
+                }
+            }
+        }
+        if (existing_handle) {
+            // Erase any extra duplicates if more than one existed.
+            for (auto itr = event_queue.begin(); itr != event_queue.end();) {
+                if (itr->type_ptr == target_ptr && itr->handle != *existing_handle) {
+                    const auto to_erase = itr->handle;
+                    ++itr;
+                    event_queue.erase(to_erase);
+                } else {
+                    ++itr;
+                }
+            }
+            const s64 prev_top = event_queue.top().time;
+'@ @'
+        bool updated = false;
+        std::optional<heap_t::handle_type> existing_handle;
+        boost::container::small_vector<heap_t::handle_type, 4> duplicate_handles;
+        for (auto itr = event_queue.begin(); itr != event_queue.end(); ++itr) {
+            if (itr->type_ptr == target_ptr) {
+                if (!existing_handle) {
+                    existing_handle = itr->handle;
+                } else {
+                    // Collect duplicate handles before erasing: fibonacci_heap::erase
+                    // consolidates the heap and invalidates in-flight iterators.
+                    duplicate_handles.push_back(itr->handle);
+                }
+            }
+        }
+        if (existing_handle) {
+            // Erase any extra duplicates if more than one existed.
+            for (const auto& duplicate_handle : duplicate_handles) {
+                event_queue.erase(duplicate_handle);
+            }
+            const s64 prev_top = event_queue.top().time;
 '@
 Save-Source $path $text
