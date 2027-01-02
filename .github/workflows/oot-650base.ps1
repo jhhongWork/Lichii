@@ -23,6 +23,7 @@
 # 22. Upstream graphics and memory fixes: #4422, #4413, #4385.
 # 23. Upstream CPU translator: #4439, #4440 and the floating-point fast paths of #4435.
 # 24. Upstream #4435 in parts: thread wake-ups, timing, macro state reuse.
+# 25. The library search also looks through the user's own search names.
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -3551,5 +3552,109 @@ $text = Swap-Text $text @'
                 event_queue.erase(duplicate_handle);
             }
             const s64 prev_top = event_queue.top().time;
+'@
+Save-Source $path $text
+
+# ---- 25. The library search also looks through the user's own search names.
+# ---- v8.126: the library search also looks through the user's own search names (user/names/search.txt)
+$path = 'lichii/game/common.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+inline bool FilterMatches(const QString& filter, const QStandardItem* item) {
+'@ @'
+/// The user's other names for a game, in lower case, one per line: names in another language and
+/// short forms, for the search only. They come from names/search.txt in the user folder.
+QString SearchNames(quint64 program_id);
+
+inline bool FilterMatches(const QString& filter, const QStandardItem* item) {
+'@
+$text = Swap-Text $text @'
+    const QString file_name = sluggify(file_part) + QLatin1Char{' '} + file_title;
+    return (ContainsAllWords(file_name, norm_filter) ||
+            ContainsAllWords(file_title, norm_filter)) ||
+'@ @'
+    const QString search_names = sluggify(SearchNames(program_id));
+    const QString file_name = sluggify(file_part) + QLatin1Char{' '} + file_title +
+                              QLatin1Char{' '} + search_names;
+    // Spaces are a matter of taste in Korean: a name is also found when they are written differently.
+    const auto without_spaces = [](QString s) { return s.remove(QLatin1Char{' '}); };
+    const QString joined_filter = without_spaces(norm_filter);
+    const auto contains_joined = [&](const QString& names) {
+        return !joined_filter.isEmpty() && without_spaces(names).contains(joined_filter);
+    };
+    return (ContainsAllWords(file_name, norm_filter) ||
+            ContainsAllWords(file_title, norm_filter)) ||
+           contains_joined(file_title) || contains_joined(search_names) ||
+'@
+Save-Source $path $text
+
+$path = 'lichii/game/game_list.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+#include <QApplication>
+#include <QDir>
+#include <QFileInfo>
+'@ @'
+#include <QApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+'@
+$text = Swap-Text $text @'
+#include <QHeaderView>
+'@ @'
+#include <QHash>
+#include <QHeaderView>
+'@
+$text = Swap-Text $text @'
+#include "common/fs/fs_util.h"
+'@ @'
+#include "common/fs/fs_util.h"
+#include "common/fs/path_util.h"
+'@
+$text = Swap-Text $text @'
+class GameListViewModel final : public QSortFilterProxyModel {
+'@ @'
+// One game per line: its title ID, "=", and its names with "|" between them. "#" starts a comment.
+// Only the library uses this, on the interface's thread. A changed file is read again.
+QString Lichii::SearchNames(quint64 program_id) {
+    static QHash<quint64, QString> names;
+    static QDateTime read_time;
+    static QElapsedTimer checked;
+    if (!checked.isValid() || checked.elapsed() > 2000) {
+        checked.start();
+        const auto path =
+            Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "names" / "search.txt";
+        QFile file(QString::fromStdString(Common::FS::PathToUTF8String(path)));
+        const QDateTime modified = QFileInfo(file).lastModified();
+        constexpr qint64 MaxBytes = 1024 * 1024;
+        if (!modified.isValid()) {
+            names.clear();
+            read_time = {};
+        } else if (modified != read_time && file.size() <= MaxBytes &&
+                   file.open(QIODevice::ReadOnly)) {
+            names.clear();
+            read_time = modified;
+            QString text = QString::fromUtf8(file.read(MaxBytes));
+            text.remove(QChar{u'\uFEFF'}).remove(QLatin1Char{'\r'});
+            for (const QString& line : text.split(QLatin1Char{'\n'}, Qt::SkipEmptyParts)) {
+                const qsizetype equals = line.indexOf(QLatin1Char{'='});
+                bool is_id = false;
+                const quint64 id = equals == 16 ? line.left(16).toULongLong(&is_id, 16) : 0;
+                if (is_id && id != 0) {
+                    names.insert(id, line.mid(equals + 1)
+                                         .toLower()
+                                         .replace(QLatin1Char{'|'}, QLatin1Char{'\n'}));
+                }
+            }
+            LOG_INFO(Frontend, "Search names read for {} games", names.size());
+        }
+    }
+    return names.value(program_id);
+}
+
+class GameListViewModel final : public QSortFilterProxyModel {
 '@
 Save-Source $path $text
