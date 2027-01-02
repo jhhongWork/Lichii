@@ -24,6 +24,7 @@
 # 23. Upstream CPU translator: #4439, #4440 and the floating-point fast paths of #4435.
 # 24. Upstream #4435 in parts: thread wake-ups, timing, macro state reuse.
 # 25. The library search also looks through the user's own search names.
+# 26. A save state pairs the GPU channels by their order, so a state also loads at a title screen that makes them again.
 param([string]$Root = $env:GITHUB_WORKSPACE)
 $ErrorActionPreference = 'Stop'
 $enc = New-Object Text.UTF8Encoding $false
@@ -3656,5 +3657,317 @@ QString Lichii::SearchNames(quint64 program_id) {
 }
 
 class GameListViewModel final : public QSortFilterProxyModel {
+'@
+Save-Source $path $text
+
+# ---- 26. A save state pairs the GPU channels by their order, so a state also loads at a title screen that makes them again.
+# ---- v8.127: a save state pairs the GPU channels by their order, not by their number
+$path = 'core/hle/service/nvdrv/devices/nvhost_gpu.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    Kernel::KEvent* QueryEvent(u32 event_id) override;
+
+private:
+    friend class nvhost_as_gpu;
+'@ @'
+    Kernel::KEvent* QueryEvent(u32 event_id) override;
+
+    /// What a save state keeps of an open channel: its descriptor, syncpoint and session, whether
+    /// it is ready, and what the game set on it. Only at a stop point.
+    using AtStop = std::array<u64, 8>;
+    AtStop ChannelAtStop(DeviceFD fd) const;
+    /// Gives the channel the descriptor, the syncpoint and the settings of a saved one.
+    void SetChannelForLoad(const AtStop& saved);
+
+private:
+    friend class nvhost_as_gpu;
+'@
+$text = Swap-Text $text @'
+#include <map>
+#include <memory>
+#include <vector>
+#include "common/bit_field.h"
+'@ @'
+#include <array>
+#include <map>
+#include <memory>
+#include <vector>
+#include "common/bit_field.h"
+'@
+Save-Source $path $text
+
+$path = 'core/hle/service/nvdrv/devices/nvhost_gpu.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+void nvhost_gpu::OnClose(DeviceFD fd) {
+    sessions.erase(fd);
+}
+'@ @'
+void nvhost_gpu::OnClose(DeviceFD fd) {
+    sessions.erase(fd);
+}
+
+nvhost_gpu::AtStop nvhost_gpu::ChannelAtStop(DeviceFD fd) const {
+    const auto session = sessions.find(fd);
+    return {static_cast<u64>(fd),
+            channel_syncpoint,
+            session != sessions.end() ? static_cast<u64>(session->second.id) : ~u64{0},
+            channel_state->initialized ? 1ULL : 0ULL,
+            static_cast<u32>(static_cast<s32>(nvmap_fd)),
+            static_cast<u64>(user_data),
+            static_cast<u32>(channel_priority),
+            static_cast<u32>(channel_timeslice)};
+}
+
+void nvhost_gpu::SetChannelForLoad(const AtStop& saved) {
+    // The load checked that the session is this channel's own (Module::CanSetGpuChannels).
+    sessions.clear();
+    sessions[static_cast<DeviceFD>(saved[0])] = NvCore::SessionId{static_cast<size_t>(saved[2])};
+    channel_syncpoint = static_cast<u32>(saved[1]);
+    nvmap_fd = static_cast<s32>(static_cast<u32>(saved[4]));
+    user_data = saved[5];
+    channel_priority = static_cast<u32>(saved[6]);
+    channel_timeslice = static_cast<u32>(saved[7]);
+}
+'@
+Save-Source $path $text
+
+$path = 'core/hle/service/nvdrv/nvdrv.h'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+    void SetVideoChannels(const VideoChannels& saved);
+'@ @'
+    void SetVideoChannels(const VideoChannels& saved);
+
+    /// The open GPU channels (nvhost_gpu::ChannelAtStop) in the order of their descriptors.
+    using GpuChannels = std::vector<std::array<u64, 8>>;
+    GpuChannels GpuChannelsNow() const;
+    bool CanSetGpuChannels(const GpuChannels& saved) const;
+    void SetGpuChannels(const GpuChannels& saved);
+'@
+Save-Source $path $text
+
+$path = 'core/hle/service/nvdrv/nvdrv.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+void Module::CaptureHostState(Core::SaveState::HostCapture& capture) {
+'@ @'
+namespace {
+constexpr std::string_view GpuChannelName{"/dev/nvhost-gpu"};
+} // namespace
+
+Module::GpuChannels Module::GpuChannelsNow() const {
+    GpuChannels now;
+    for (const auto& [fd, device] : open_files) {
+        if (device->DeviceName() == GpuChannelName) {
+            now.push_back(std::static_pointer_cast<Devices::nvhost_gpu>(device)->ChannelAtStop(fd));
+        }
+    }
+    std::ranges::sort(now);
+    return now;
+}
+
+bool Module::CanSetGpuChannels(const GpuChannels& saved) const {
+    const GpuChannels now = GpuChannelsNow();
+    if (saved == now) {
+        return true;
+    }
+    // A game that makes its channels again on the way from its title screen gets new descriptors
+    // and numbers for them. As many channels in the same order do the same work, so this
+    // machine's channels take the descriptors of the save. Switch 2 drivers keep more by the
+    // channel: there the descriptors must be the same.
+    if (saved.size() != now.size()) {
+        return false;
+    }
+    u64 last_fd = 0;
+    std::vector<u64> syncpoints;
+    for (size_t i = 0; i < saved.size(); ++i) {
+        const auto& channel = saved[i];
+        const u64 fd = channel[0], syncpoint = channel[1];
+        if (fd <= last_fd || fd > 0x7fffffff || syncpoint == 0 || syncpoint >= MaxSyncPoints ||
+            channel[2] != now[i][2] || channel[3] != now[i][3] ||
+            (Devices::g_nx2_driver && fd != now[i][0])) {
+            return false;
+        }
+        last_fd = fd;
+        if (std::ranges::find(syncpoints, syncpoint) != syncpoints.end()) {
+            return false;
+        }
+        syncpoints.push_back(syncpoint);
+        // A video channel of this machine at the place is closed before (SetVideoChannels).
+        const auto it = open_files.find(static_cast<DeviceFD>(fd));
+        if (it != open_files.end() && it->second->DeviceName() != GpuChannelName &&
+            std::ranges::find(VideoChannelNames, it->second->DeviceName()) ==
+                VideoChannelNames.end()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Module::SetGpuChannels(const GpuChannels& saved) {
+    const GpuChannels now = GpuChannelsNow();
+    if (saved == now) {
+        return;
+    }
+    std::vector<std::shared_ptr<Devices::nvdevice>> devices;
+    for (const auto& channel : now) {
+        const auto it = open_files.find(static_cast<DeviceFD>(channel[0]));
+        devices.push_back(it->second);
+        open_files.erase(it);
+    }
+    for (size_t i = 0; i < saved.size(); ++i) {
+        const auto fd = static_cast<DeviceFD>(saved[i][0]);
+        std::static_pointer_cast<Devices::nvhost_gpu>(devices[i])->SetChannelForLoad(saved[i]);
+        open_files.insert_or_assign(fd, devices[i]);
+        LOG_INFO(Service_NVDRV, "Save state load: GPU channel fd {} is fd {} (syncpoint {} -> {})",
+                 now[i][0], fd, now[i][1], saved[i][1]);
+    }
+}
+
+void Module::CaptureHostState(Core::SaveState::HostCapture& capture) {
+'@
+$text = Swap-Text $text @'
+                          "NV video channels");
+    std::map<DeviceFD, std::vector<u8>> files;
+'@ @'
+                          "NV video channels");
+    // Also before the syncpoint counters, which hold what is reserved in the save.
+    capture.PreparedState([this] { return GpuChannelsNow(); },
+                          [this](GpuChannels&& wanted) -> std::function<void()> {
+                              if (!CanSetGpuChannels(wanted)) {
+                                  return {};
+                              }
+                              return [this, saved = std::move(wanted)] { SetGpuChannels(saved); };
+                          },
+                          "NV GPU channels");
+    std::map<DeviceFD, std::vector<u8>> files;
+'@
+$text = Swap-Text $text @'
+        if (std::ranges::find(VideoChannelNames, name) != VideoChannelNames.end()) {
+            continue;
+        }
+        files.emplace(fd, std::vector<u8>(name.begin(), name.end()));
+'@ @'
+        if (name == GpuChannelName ||
+            std::ranges::find(VideoChannelNames, name) != VideoChannelNames.end()) {
+            continue;
+        }
+        files.emplace(fd, std::vector<u8>(name.begin(), name.end()));
+'@
+Save-Source $path $text
+
+$path = 'core/savestate/kernel_image.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+/// The events of a heap that the host objects of a state list name: a pointer list or a raw
+'@ @'
+/// The place and the length of the number of a GPU channel in the role of one of its events
+/// ("...:GpuChannel6:ErrorNotifier#0", nvhost_gpu), or a length of 0.
+std::pair<size_t, size_t> GpuChannelNumber(std::string_view role) {
+    constexpr std::string_view mark{":GpuChannel"};
+    const size_t found = role.find(mark);
+    if (found == std::string_view::npos) {
+        return {0, 0};
+    }
+    const size_t start = found + mark.size();
+    const size_t end = role.find_first_not_of("0123456789", start);
+    if (end == std::string_view::npos || role[end] != ':' || end - start > 9) {
+        return {0, 0};
+    }
+    return {start, end - start};
+}
+
+/// Gives the events of the file's GPU channels the numbers of this machine's channels, in
+/// order. A game that makes its channels again on the way from its title screen has the same
+/// ones with higher numbers. With another count of channels the roles stay as they are, and the
+/// load is refused for them.
+void PairGpuChannels(Roles& file_roles, const Roles& own_roles) {
+    const auto numbers = [](const Roles& roles) {
+        std::set<u32> out;
+        if (const auto events = roles.find("KEvent"); events != roles.end()) {
+            for (const auto& [slot, role] : events->second) {
+                if (const auto [at, size] = GpuChannelNumber(role); size != 0) {
+                    out.insert(static_cast<u32>(std::stoul(role.substr(at, size))));
+                }
+            }
+        }
+        return out;
+    };
+    const std::set<u32> file = numbers(file_roles), own = numbers(own_roles);
+    if (file == own || file.size() != own.size()) {
+        return;
+    }
+    std::map<u32, u32> own_number;
+    for (auto from = file.begin(), to = own.begin(); from != file.end(); ++from, ++to) {
+        own_number.emplace(*from, *to);
+    }
+    for (auto& [slot, role] : file_roles.at("KEvent")) {
+        if (const auto [at, size] = GpuChannelNumber(role); size != 0) {
+            const auto number = static_cast<u32>(std::stoul(role.substr(at, size)));
+            role.replace(at, size, fmt::format("{}", own_number.at(number)));
+        }
+    }
+}
+
+/// The events of a heap that the host objects of a state list name: a pointer list or a raw
+'@
+$text = Swap-Text $text @'
+    const Roles own_roles = ObjectRoles(system, scan);
+    for (const SavedHeap& heap : heaps) {
+'@ @'
+    const Roles own_roles = ObjectRoles(system, scan);
+    PairGpuChannels(file_roles, own_roles);
+    for (const SavedHeap& heap : heaps) {
+'@
+Save-Source $path $text
+
+$path = 'video_core/savestate/gpu_state.cpp'
+$text = Read-Source $path
+$text = Swap-Text $text @'
+struct GpuSnapshot {
+    std::vector<Record> states;
+'@ @'
+struct GpuSnapshot {
+    /// This machine's channel for each channel of the file: as many, in the same order. The
+    /// records and `prepared` have the file's numbers.
+    std::map<s32, s32> own_channels;
+    std::vector<Record> states;
+'@
+$text = Swap-Text $text @'
+    // Read in CaptureChannel and CaptureGlobals order. Every record must occur exactly once.
+    const auto read_state = [&](StateKind kind, Tegra::Control::ChannelState* channel = nullptr) {
+'@ @'
+    // The file's number of the channel in work. The numbers rise from channel to channel.
+    s32 file_channel = -1;
+    // Read in CaptureChannel and CaptureGlobals order. Every record must occur exactly once.
+    const auto read_state = [&](StateKind kind, Tegra::Control::ChannelState* channel = nullptr) {
+'@
+$text = Swap-Text $text @'
+            header.channel != (channel ? channel->bind_id : -1)) {
+'@ @'
+            header.channel != (channel ? file_channel : -1)) {
+'@
+$text = Swap-Text $text @'
+        if (saved.bind_id != channel->bind_id ||
+            saved.address_space != AddressSpaceId(system, *channel->memory_manager)) {
+            return "the GPU channels or their address spaces are not those of the save";
+        }
+'@ @'
+        if (saved.bind_id <= file_channel ||
+            saved.address_space != AddressSpaceId(system, *channel->memory_manager)) {
+            return "the GPU channels or their address spaces are not those of the save";
+        }
+        file_channel = saved.bind_id;
+        snapshot->own_channels.emplace(file_channel, channel->bind_id);
+'@
+$text = Swap-Text $text @'
+        const auto it = channels.find(header.channel);
+        auto* const channel = it != channels.end() ? it->second : nullptr;
+'@ @'
+        const auto own = snapshot.own_channels.find(header.channel);
+        const auto it = own != snapshot.own_channels.end() ? channels.find(own->second)
+                                                           : channels.end();
+        auto* const channel = it != channels.end() ? it->second : nullptr;
 '@
 Save-Source $path $text

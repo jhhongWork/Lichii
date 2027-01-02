@@ -38,6 +38,7 @@ name: nnk-build
 # Then: v8.016, also by a left click.
 # Then: v8.101, upstream fixes after build-861.
 # Then: v8.126, search names for the library; no fsr4-vk any more.
+# Then: v8.127, save states pair the GPU channels by order.
 # v6m: v6k with official fixes of 28 and 29 December (the last edit step).
 # v6k: v6j with the fixes of the fifth and sixth review rounds (the last edit steps).
 # v6j: v6i with the fixes of the fourth review round and a library window that keeps its place (the three last edit steps).
@@ -65,7 +66,7 @@ jobs:
     fail-fast: false
     matrix:
       include:
-        - variant: v8.126
+        - variant: v8.127
           later: 3527 3578 3630 3652 3655 3656 3658 3679 3687 3688 3695 3698 3754 3826 3846 3847 3848 3850 3853 3877 3889 3492 3729 3825 3828
           picks: 3912 3213 2599 2638 3852 3859 3873 4002 3798 3756 3871 3602 3330 2385 3899 3634 1798 3724
   env:
@@ -11113,7 +11114,7 @@ jobs:
       file=$(cygpath -u "$RUNNER_TEMP")/oot-650base.ps1
       curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$file" \
         "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/oot-650base.ps1"
-      echo "b3b81b84b44eedd792614f62d8c31b6df115444e98f194a91508be09d2dc0a58  $file" | sha256sum -c -
+      echo "1c399820e163e28d0ea4cbb8639a9c3e88b9da7e32f4112ccd13b14e7135b607  $file" | sha256sum -c -
       pwsh -NoProfile -File "$(cygpath -w "$file")" -Root "$GITHUB_WORKSPACE"
       git diff --stat | tail -n 1
 
